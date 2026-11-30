@@ -1,0 +1,99 @@
+# TerraLite Parallel and Distributed Implementation Plan
+
+## Project fit
+
+TerraLite is a suitable candidate to propose for the capstone, subject to instructor approval. It already has a sequential CPU terrain-generation pipeline, and the independent per-vertex work provides opportunities for parallelization. The project must demonstrate more than local multithreading: the target is a genuinely distributed run across multiple physical or virtual nodes, with empirical performance results and recovery from a worker failure.
+
+The current UI supports terrain resolutions up to 1024 x 1024. Profile the existing program before committing to the workload size or implementation scope; if a single generation is too short to benchmark reliably, add a repeatable batch mode for throughput measurements.
+
+## Goals
+
+- Establish a measured sequential baseline and identify the actual compute and memory bottlenecks.
+- Partition terrain-generation work across cluster workers without redundant computation or data races.
+- Keep OpenGL and UI operations on the coordinator process; workers perform CPU computation only.
+- Demonstrate repeatable results, measured speedup, and safe recovery from a failed worker.
+- Document cluster operations, monitoring, resource scheduling, and scale-out policy.
+
+## Current computation and parallelization opportunities
+
+Terrain construction, noise generation, erosion, and normal calculation are implemented primarily in `Core/Renderer/TerrainGeometry.cpp` and `Core/Utils/Noise.h`.
+
+| Stage | Parallelization approach | Dependencies and correctness considerations |
+|---|---|---|
+| Voronoi ridges | Generate feature points once per job, then compute disjoint tiles of output vertices. | Each output vertex is independent after the feature set is fixed. Global height normalization requires a min/max reduction after tile results return. |
+| Perlin noise | Compute disjoint tiles of output vertices. | Vertices are independent. Normalize only after all tiles have completed. |
+| Perturbation | Read from an immutable source height field and write disjoint output tiles. | Bilinear sampling can cross tile boundaries. Make the full source field available to workers or provide sufficient halo data. Generate displacement fields once per job. |
+| Diamond-square | Parallelize independent points within each algorithmic stage, then synchronize before the next stage. | Each stage consumes values created by prior stages. Independent tiling without coordinating those dependencies would change the algorithm. Use a deterministic seed and ensure random values do not depend on worker scheduling. |
+| Erosion | Use per-iteration input/output state and explicit transfer accumulation or another race-free update strategy. | `FastErode` currently mutates both a vertex and its neighbor in place. Parallelizing that loop directly causes conflicting writes and potentially order-dependent results. A distributed design must define how boundary transfers and iteration barriers work. |
+| Normals | Compute disjoint vertex tiles after the height field is finalized. | Central differences read adjacent heights, so provide neighboring rows/columns at tile boundaries. |
+| Mesh construction | Build or assemble vertex/index data on the coordinator. | OpenGL buffer creation and upload remain on the process owning the graphics context. |
+
+`ApplyNoise` currently generates Diamond-square and Voronoi values before checking whether each feature is enabled. Record this behavior in baseline measurements and keep settings comparable between baseline and distributed runs. It may be optimized separately, but that change should be measured and not confused with distributed speedup.
+
+## Proposed architecture
+
+1. **Coordinator:** The TerraLite application owns the UI, OpenGL context, job configuration, task scheduling, result assembly, and final GPU upload.
+2. **Work queue:** A queue distributes uniquely identified work items, such as `(job ID, stage, tile ID, seed, settings)`, to workers. The queue protocol and deployment should be selected with the available course infrastructure.
+3. **Workers:** C++ worker processes or containers execute CPU-only stages. Workers should not create or use the OpenGL context.
+4. **Result assembly:** Workers return tile results and any required local statistics. The coordinator validates IDs, assembles the height field, performs global reductions, and starts dependent stages only after their inputs are ready.
+5. **Failure boundary:** A worker failure must not invalidate completed tiles. The coordinator retries unfinished work and publishes the terrain only after all required results have been validated.
+
+Docker Swarm is one possible deployment for coordinator and worker containers on the course VMs. MPI is another possible implementation option, but failure recovery after an MPI rank fails may require additional checkpointing or restarting the job. Choose the framework based on course requirements and available resources.
+
+## Implementation phases
+
+### 1. Profile and establish the baseline
+
+- Profile a release build with an appropriate CPU profiler.
+- Measure individual stages as well as end-to-end generation time.
+- Record resolution, all generation settings, random seed, compiler/build configuration, hardware, and memory use.
+- Repeat runs and report a stable summary, such as median and spread.
+- Add a headless or batch benchmark path if needed to generate repeatable workloads without UI interaction.
+
+### 2. Separate the compute kernel from the application
+
+- Define a terrain-generation input containing resolution, settings, and seed.
+- Make the compute path return a height field and any derived data without requiring GLFW, ImGui, or OpenGL.
+- Preserve the current application as the coordinator and upload completed geometry on the graphics-context thread.
+- Ensure that each job uses explicit, reproducible random state rather than shared global randomness.
+
+### 3. Implement and validate tile-based work
+
+- Start with Voronoi, Perlin, and normal calculation.
+- Define tile ownership so every output vertex is written exactly once.
+- Handle global min/max normalization as a reduction.
+- Add halos or full-field reads where sampling requires values outside a tile.
+- Compare generated outputs against the sequential implementation using fixed inputs and seeds.
+- Then address Diamond-square stage barriers and erosion’s conflict-free iteration/update model.
+
+### 4. Deploy the multi-node system
+
+- Package the coordinator and worker runtime for the chosen cluster framework.
+- Send jobs with stable IDs and return results tagged with the same job and tile identifiers.
+- Make retries safe: a repeated task must not be applied twice to the assembled output.
+- Measure communication, scheduling, and assembly overhead in addition to worker compute time.
+
+### 5. Demonstrate resilience and operations
+
+- Track task state and completed tiles; retry work assigned to an unavailable worker.
+- During a run, intentionally stop a worker or interrupt its network connection.
+- Demonstrate that incomplete work is reassigned, completed results remain valid, and the final height field is not published until complete.
+- Define monitoring for worker health, queue depth, task duration, failures, memory, and coordinator progress.
+- Document resource limits, scheduling, and when to scale workers in or out.
+
+## Evaluation and success criteria
+
+Compare the sequential baseline and distributed implementation with identical seeds, settings, resolutions, and output validation. Report:
+
+- End-to-end generation time and throughput.
+- Stage-level times and the fraction of time parallelized.
+- Results across multiple worker counts, including the cost of communication and coordination.
+- Memory use and resource configuration.
+- Actual speedup, `T_sequential / T_distributed`, against the Amdahl's Law estimate:
+
+  `S(N) = 1 / ((1 - P) + P / N)`
+
+  where `P` is the measured parallelizable fraction and `N` is the effective number of workers or processing units used in the model. Explain why observed performance differs from the theoretical estimate.
+- A recorded worker-failure demonstration showing that unfinished work is recovered without publishing incomplete or corrupted output.
+
+The project is successful when it produces validated terrain across multiple nodes, demonstrates recovery during execution, and shows measured improvement over the sequential baseline. Local multithreading alone does not meet the distributed-system objective described in the rubric.

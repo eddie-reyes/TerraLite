@@ -11,6 +11,7 @@ _deps/
 
 # Visual Studio
 .vs/
+.vscode/
 *.VC.db
 *.opensdf
 *.sdf
