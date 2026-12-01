@@ -21,7 +21,7 @@ Terrain construction, noise generation, erosion, and normal calculation are impl
 | Stage | Parallelization approach | Dependencies and correctness considerations |
 |---|---|---|
 | Voronoi ridges | Generate feature points once per job, then compute disjoint tiles of output vertices. | Each output vertex is independent after the feature set is fixed. Global height normalization requires a min/max reduction after tile results return. |
-| Perlin noise | Compute disjoint tiles of output vertices. | Vertices are independent. Normalize only after all tiles have completed. |
+| Perlin noise | Compute disjoint tiles of output vertices. | Implemented with a shared per-vertex kernel and MPI row partitioning. Vertices are independent; MPI normalizes after gathering all tiles. |
 | Perturbation | Read from an immutable source height field and write disjoint output tiles. | Bilinear sampling can cross tile boundaries. Make the full source field available to workers or provide sufficient halo data. Generate displacement fields once per job. |
 | Diamond-square | Parallelize independent points within each algorithmic stage, then synchronize before the next stage. | Each stage consumes values created by prior stages. Independent tiling without coordinating those dependencies would change the algorithm. Use a deterministic seed and ensure random values do not depend on worker scheduling. |
 | Erosion | Use per-iteration input/output state and explicit transfer accumulation or another race-free update strategy. | `FastErode` currently mutates both a vertex and its neighbor in place. Parallelizing that loop directly causes conflicting writes and potentially order-dependent results. A distributed design must define how boundary transfers and iteration barriers work. |
@@ -33,7 +33,7 @@ Terrain construction, noise generation, erosion, and normal calculation are impl
 ## Proposed architecture
 
 1. **MPI ranks:** Launch the same headless terrain executable on all six VMs with `mpirun` and the provided machinefile.
-2. **Root rank:** Rank 0 parses job options, creates and broadcasts seeded Voronoi feature points, gathers computed rows, normalizes the height field, and writes a PNG.
+2. **Root rank:** Rank 0 parses job options, creates and broadcasts seeded Voronoi feature points when that algorithm is selected, gathers computed rows, normalizes the height field, and writes a PNG.
 3. **Worker ranks:** Each rank computes a disjoint, balanced range of rows. The initial implementation uses MPI broadcasts and `MPI_Gatherv`; workers do not need an OpenGL context.
 4. **GUI integration:** The existing desktop application remains separate and can import the generated grayscale PNG through its existing File > Open flow.
 5. **Failure boundary:** Standard MPI jobs commonly abort if a rank or node disappears. Verify fault-tolerance support in the installed Open MPI build; if resilient MPI is unavailable, use checkpointed job restart or another explicitly approved recovery mechanism rather than claiming in-job rank recovery.
@@ -62,7 +62,7 @@ Docker Swarm is one possible deployment for coordinator and worker containers on
 ### 3. Implement and validate tile-based work
 
 - Start with a headless MPI Voronoi generator and validate its PNG output in the desktop app.
-- Extend the shared row-tile kernel to Perlin and normal calculation.
+- Extend the shared row-tile kernel to Perlin and normal calculation. Perlin is implemented; distributed normal calculation remains.
 - Define tile ownership so every output vertex is written exactly once.
 - Handle global min/max normalization as a reduction.
 - Add halos or full-field reads where sampling requires values outside a tile.

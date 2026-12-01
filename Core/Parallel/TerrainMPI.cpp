@@ -1,3 +1,4 @@
+#include "../Utils/PerlinKernel.h"
 #include "../Utils/VoronoiKernel.h"
 #include "../Vendor/stb_image_write.h"
 
@@ -15,11 +16,18 @@
 
 namespace
 {
+    enum class Algorithm
+    {
+        Voronoi,
+        Perlin
+    };
+
     struct Options
     {
         int resolution = 512;
         int cellsPerAxis = 4;
         int pointsPerCell = 1;
+        Algorithm algorithm = Algorithm::Voronoi;
         unsigned long long seed = 1;
         std::string outputPath = "terrain_mpi.png";
     };
@@ -35,9 +43,9 @@ namespace
     {
         std::cout
             << "Usage: " << executable
-            << " [--resolution N] [--cells N] [--points-per-cell N]"
+            << " [--algorithm voronoi|perlin] [--resolution N] [--cells N] [--points-per-cell N]"
             << " [--seed N] [--output path]\n"
-            << "Defaults: resolution=512, cells=4, points-per-cell=1, seed=1,"
+            << "Defaults: algorithm=voronoi, resolution=512, cells=4, points-per-cell=1, seed=1,"
             << " output=terrain_mpi.png\n";
     }
 
@@ -70,7 +78,20 @@ namespace
             }
 
             const char* value = argv[++i];
-            if (argument == "--resolution")
+            if (argument == "--algorithm")
+            {
+                const std::string algorithm(value);
+                if (algorithm == "voronoi")
+                    options.algorithm = Algorithm::Voronoi;
+                else if (algorithm == "perlin")
+                    options.algorithm = Algorithm::Perlin;
+                else
+                {
+                    std::cerr << "Unknown algorithm: " << value << ". Choose voronoi or perlin.\n";
+                    return ParseResult::Error;
+                }
+            }
+            else if (argument == "--resolution")
             {
                 if (!ParseInteger(value, options.resolution))
                 {
@@ -118,9 +139,9 @@ namespace
             }
         }
 
-        if (options.resolution <= 0 || options.cellsPerAxis <= 0 || options.pointsPerCell <= 0)
+        if (options.resolution <= 0)
         {
-            std::cerr << "Resolution, cell count, and feature-point count must be positive.\n";
+            std::cerr << "Resolution must be positive.\n";
             return ParseResult::Error;
         }
 
@@ -138,20 +159,29 @@ namespace
             return ParseResult::Error;
         }
 
-        const size_t cells = static_cast<size_t>(options.cellsPerAxis);
-        const size_t pointsPerCell = static_cast<size_t>(options.pointsPerCell);
-        if (cells > static_cast<size_t>(INT_MAX / 2) / cells ||
-            pointsPerCell > static_cast<size_t>(INT_MAX / 2) / (cells * cells))
+        if (options.algorithm == Algorithm::Voronoi)
         {
-            std::cerr << "Feature-point count is too large for MPI broadcasts.\n";
-            return ParseResult::Error;
-        }
+            if (options.cellsPerAxis <= 0 || options.pointsPerCell <= 0)
+            {
+                std::cerr << "Cell and feature-point counts must be positive for Voronoi.\n";
+                return ParseResult::Error;
+            }
 
-        const size_t featureCount = cells * cells * pointsPerCell;
-        if (featureCount < 2)
-        {
-            std::cerr << "At least two feature points are required to generate ridges.\n";
-            return ParseResult::Error;
+            const size_t cells = static_cast<size_t>(options.cellsPerAxis);
+            const size_t pointsPerCell = static_cast<size_t>(options.pointsPerCell);
+            if (cells > static_cast<size_t>(INT_MAX / 2) / cells ||
+                pointsPerCell > static_cast<size_t>(INT_MAX / 2) / (cells * cells))
+            {
+                std::cerr << "Feature-point count is too large for MPI broadcasts.\n";
+                return ParseResult::Error;
+            }
+
+            const size_t featureCount = cells * cells * pointsPerCell;
+            if (featureCount < 2)
+            {
+                std::cerr << "At least two feature points are required to generate ridges.\n";
+                return ParseResult::Error;
+            }
         }
 
         if (options.outputPath.size() > static_cast<size_t>(INT_MAX))
@@ -178,7 +208,7 @@ namespace
             return parseStatus == static_cast<int>(ParseResult::Help) ? 0 : 2;
         }
 
-        int config[3]{};
+        int config[4]{};
         unsigned long long seed = 0;
         int outputPathLength = 0;
         if (rank == 0)
@@ -186,11 +216,12 @@ namespace
             config[0] = options.resolution;
             config[1] = options.cellsPerAxis;
             config[2] = options.pointsPerCell;
+            config[3] = static_cast<int>(options.algorithm);
             seed = options.seed;
             outputPathLength = static_cast<int>(options.outputPath.size());
         }
 
-        MPI_Bcast(config, 3, MPI_INT, 0, MPI_COMM_WORLD);
+        MPI_Bcast(config, 4, MPI_INT, 0, MPI_COMM_WORLD);
         MPI_Bcast(&seed, 1, MPI_UNSIGNED_LONG_LONG, 0, MPI_COMM_WORLD);
         MPI_Bcast(&outputPathLength, 1, MPI_INT, 0, MPI_COMM_WORLD);
 
@@ -201,21 +232,25 @@ namespace
         options.resolution = config[0];
         options.cellsPerAxis = config[1];
         options.pointsPerCell = config[2];
+        options.algorithm = static_cast<Algorithm>(config[3]);
         options.seed = seed;
 
-        const size_t featureCount =
-            static_cast<size_t>(options.cellsPerAxis) * options.cellsPerAxis * options.pointsPerCell;
         std::vector<float> features;
-        if (rank == 0)
+        if (options.algorithm == Algorithm::Voronoi)
         {
-            features = Terrain::GenerateVoronoiFeaturePoints(
-                options.resolution, options.cellsPerAxis, options.pointsPerCell, options.seed);
+            const size_t featureCount =
+                static_cast<size_t>(options.cellsPerAxis) * options.cellsPerAxis * options.pointsPerCell;
+            if (rank == 0)
+            {
+                features = Terrain::GenerateVoronoiFeaturePoints(
+                    options.resolution, options.cellsPerAxis, options.pointsPerCell, options.seed);
+            }
+            else
+            {
+                features.resize(featureCount * 2);
+            }
+            MPI_Bcast(features.data(), static_cast<int>(features.size()), MPI_FLOAT, 0, MPI_COMM_WORLD);
         }
-        else
-        {
-            features.resize(featureCount * 2);
-        }
-        MPI_Bcast(features.data(), static_cast<int>(features.size()), MPI_FLOAT, 0, MPI_COMM_WORLD);
 
         std::vector<int> rowCounts(processCount);
         std::vector<int> rowStarts(processCount);
@@ -236,8 +271,9 @@ namespace
         const int localRowCount = rowCounts[rank];
         MPI_Barrier(MPI_COMM_WORLD);
         const double startTime = MPI_Wtime();
-        std::vector<float> localHeights = Terrain::ComputeVoronoiRows(
-            options.resolution, features, rowStarts[rank], localRowCount);
+        std::vector<float> localHeights = options.algorithm == Algorithm::Voronoi
+            ? Terrain::ComputeVoronoiRows(options.resolution, features, rowStarts[rank], localRowCount)
+            : Terrain::ComputePerlinRows(options.resolution, rowStarts[rank], localRowCount);
 
         std::vector<float> heights;
         if (rank == 0)
@@ -280,10 +316,12 @@ namespace
             }
 
             std::cout << "Generated " << options.resolution << "x" << options.resolution
-                      << " Voronoi heightmap with " << processCount << " MPI ranks.\n"
-                      << "Compute and gather time: " << computeAndGatherSeconds << " seconds.\n"
-                      << "Seed: " << options.seed << "\n"
-                      << "Output: " << options.outputPath << "\n";
+                      << (options.algorithm == Algorithm::Voronoi ? " Voronoi" : " Perlin")
+                      << " heightmap with " << processCount << " MPI ranks.\n"
+                      << "Compute and gather time: " << computeAndGatherSeconds << " seconds.\n";
+            if (options.algorithm == Algorithm::Voronoi)
+                std::cout << "Seed: " << options.seed << "\n";
+            std::cout << "Output: " << options.outputPath << "\n";
         }
 
         return 0;

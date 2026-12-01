@@ -17,13 +17,27 @@ endif()
 if (TERRALITE_BUILD_MPI)
     find_package(MPI REQUIRED COMPONENTS CXX)
 
+    if (NOT TARGET glm::glm)
+        find_package(glm 1.0.3 QUIET)
+        if (NOT glm_FOUND)
+            include(FetchContent)
+            FetchContent_Declare(
+                glm
+                DOWNLOAD_EXTRACT_TIMESTAMP OFF
+                URL https://github.com/g-truc/glm/archive/refs/tags/1.0.3.zip
+            )
+            FetchContent_MakeAvailable(glm)
+        endif()
+    endif()
+
     add_executable(TerraLiteMPI
         Core/Parallel/TerrainMPI.cpp
+        Core/Utils/PerlinKernel.h
         Core/Utils/VoronoiKernel.h
         Core/Vendor/stb_image_write.cpp
     )
 
-    target_link_libraries(TerraLiteMPI PRIVATE MPI::MPI_CXX)
+    target_link_libraries(TerraLiteMPI PRIVATE MPI::MPI_CXX glm::glm)
 endif()
 
 if (TERRALITE_BUILD_GUI)

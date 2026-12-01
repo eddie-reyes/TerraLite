@@ -1,5 +1,5 @@
-#include <glm/gtc/noise.hpp>
 #include "../Renderer/TerrainGeometry.h"
+#include "PerlinKernel.h"
 #include "VoronoiKernel.h"
 
 #include <random>
@@ -125,12 +125,10 @@ namespace Noise {
 
         Renderer::HeightMap hm(resolution, vertices);
 
-        for(int y = 0; y < resolution; ++y)
+        for (int y = 0; y < static_cast<int>(resolution); ++y)
         {
-            for (int x = 0; x < resolution; ++x)
-            {
-                hm.Set(x, y, glm::perlin(glm::vec2((float)x * 0.01, (float)y * 0.01)));
-            }
+            for (int x = 0; x < static_cast<int>(resolution); ++x)
+                hm.Set(x, y, Terrain::ComputePerlinValue(x, y));
         }
 
         Renderer::TerrainGeometry::NormalizeZValues(vertices);

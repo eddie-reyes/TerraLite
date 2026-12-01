@@ -39,17 +39,53 @@ from that directory. This will generate relevant project files which you can the
 
 ## MPI terrain generation
 
-The headless MPI target distributes Voronoi heightmap rows across MPI ranks and writes a grayscale PNG. Configure it on an Ubuntu VM with Open MPI and CMake:
+See [PARALLEL_ARCHITECTURE.md](./PARALLEL_ARCHITECTURE.md) for the implementation breakdown, data flow, parallelization boundaries, and current limitations.
+
+The headless MPI target distributes heightmap rows across MPI ranks and writes a grayscale PNG. It supports Voronoi ridges and Perlin noise; Voronoi is the default. Build it in Ubuntu 24.04 (WSL 2 is suitable) so the output is a Linux executable:
 
 ```
-cmake -S . -B build-mpi -DTERRALITE_BUILD_GUI=OFF -DTERRALITE_BUILD_MPI=ON
-cmake --build build-mpi --target TerraLiteMPI
+sudo apt update
+sudo apt install build-essential cmake openmpi-bin libopenmpi-dev
+cd /mnt/c/Users/Eddie/source/repos/TerraLite
+cmake -S . -B build-mpi -DTERRALITE_BUILD_GUI=OFF -DTERRALITE_BUILD_MPI=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build-mpi --target TerraLiteMPI -j"$(nproc)"
+
+KEY="$HOME/pnd-lab-key.pem"
+LAUNCH_VM="HOSTNAME_OR_IP_FROM_MACHINEFILE"
+scp -i "$KEY" -o StrictHostKeyChecking=accept-new \
+    build-mpi/TerraLiteMPI "ubuntu@$LAUNCH_VM:/home/ubuntu/TerraLite/TerraLiteMPI"
 ```
 
-Place the executable at the same path on each VM, then run it from the host that has the machinefile:
+Set `LAUNCH_VM` to the first host in the machinefile. Run the following on that launch VM. It assumes the machinefile's first entry is the launch VM and the other nodes use the `ubuntu` account:
 
 ```
-mpirun -np 6 --machinefile /path/to/machinefile ./build-mpi/TerraLiteMPI --resolution 1024 --seed 1 --output terrain_mpi.png
+APP_DIR="$HOME/TerraLite"
+KEY="$HOME/pnd-lab-key.pem"
+HOSTFILE="$APP_DIR/machinefile"
+
+chmod +x "$APP_DIR/TerraLiteMPI"
+for host in $(tail -n +2 "$HOSTFILE" | awk 'NF && $1 !~ /^#/ {print $1}'); do
+    scp -i "$KEY" -o StrictHostKeyChecking=accept-new \
+        "$APP_DIR/TerraLiteMPI" "ubuntu@$host:$APP_DIR/TerraLiteMPI"
+    ssh -i "$KEY" -o StrictHostKeyChecking=accept-new "ubuntu@$host" \
+        "chmod +x '$APP_DIR/TerraLiteMPI'"
+done
+
+mpirun \
+    --mca plm_rsh_agent "ssh -i $KEY -o StrictHostKeyChecking=accept-new" \
+    --mca btl_tcp_if_include ens3 \
+    --mca oob_tcp_if_include ens3 \
+    --hostfile "$HOSTFILE" -np 6 \
+    --wdir "$APP_DIR" "$APP_DIR/TerraLiteMPI" \
+    --resolution 1024 --seed 1 --output terrain_mpi.png
 ```
 
-The `--cells` and `--points-per-cell` options control the Voronoi feature layout. Rank 0 writes the output PNG, which can be loaded in TerraLite through **File > Open**. This is the first distributed stage; the remaining terrain algorithms are not yet part of the MPI executable.
+When rebuilding, first copy the newly built `build-mpi/TerraLiteMPI` from WSL to `"$APP_DIR/TerraLiteMPI"` on the launch VM, then rerun the copy loop. The MPI ranks use the `ens3` VM network interface; confirm it is the reachable interface on every node. The key path, username, hostfile location, and number of ranks can be adjusted for the cluster.
+
+Select the computation with `--algorithm voronoi` or `--algorithm perlin`. For example, change the final application arguments above to `--algorithm perlin --resolution 1024 --output terrain_perlin_mpi.png`. The `--cells`, `--points-per-cell`, and `--seed` options affect Voronoi and are ignored by Perlin. Rank 0 writes the output PNG, which can be loaded in TerraLite through **File > Open**. Other terrain operations such as perturbation and erosion are not yet part of the MPI executable.
+
+To download the generated PNG to the local Windows Downloads folder, run this from a local PowerShell terminal in the directory containing `pnd-lab-key.pem`:
+
+```
+scp -i pnd-lab-key.pem ubuntu@10.166.128.61:~/TerraLite/terrain_mpi.png "$HOME\Downloads\terrain_mpi.png"
+```

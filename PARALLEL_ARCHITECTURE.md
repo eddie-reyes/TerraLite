@@ -1,0 +1,137 @@
+# TerraLite Parallel Architecture Breakdown
+
+This document describes the parallel implementation on `experimental/parallel` as it exists today. It is intended as a technical reference for the capstone presentation. The MPI program is a headless, distributed heightmap generator; it is not yet a distributed version of the complete interactive terrain application.
+
+## Presentation summary
+
+TerraLite distributes independent terrain-height calculations across MPI ranks. Rank 0 reads the command-line configuration and coordinates the job; every rank computes a disjoint, contiguous set of image rows. Rank 0 gathers the rows, normalizes the complete height field, and writes a grayscale PNG. The current executable supports Voronoi ridges and Perlin noise.
+
+```text
+                         MPI job (same executable on all ranks)
+                      ┌──────────────────────────────────────────┐
+                      │                                          │
+User options ───────► │ Rank 0: configure and coordinate         │
+                      │   ├─ Voronoi: generate and broadcast     │
+                      │   │  seeded feature points                │
+                      │   ├─ distribute row ownership            │
+                      │   └─ gather, normalize, write PNG         │
+                      │                                          │
+                      │ Rank 0 ... Rank P-1: compute own rows    │
+                      └──────────────────────────────────────────┘
+                                        │
+                                        ▼
+                              terrain heightmap PNG
+                                        │
+                                        ▼
+                              TerraLite GUI: File > Open
+```
+
+## Components and responsibilities
+
+| Component | Responsibility |
+|---|---|
+| `Core/Parallel/TerrainMPI.cpp` | Headless MPI entry point, argument parsing, configuration broadcasts, balanced row ownership, compute dispatch, result gathering, timing, normalization, and PNG output. |
+| `Core/Utils/VoronoiKernel.h` | Shared Voronoi feature generation, per-row ridge calculation, and global heightmap normalization. Used by both the GUI noise code and MPI program. |
+| `Core/Utils/PerlinKernel.h` | Shared per-pixel Perlin sampling function and row calculation. The GUI and MPI paths use the same sampling function. |
+| `Core/Utils/Noise.h` | Existing desktop noise operations. Its Voronoi and Perlin paths call the shared kernels, but the GUI still runs these loops locally and serially. |
+| `CMakeLists.txt` | Keeps the GUI and MPI builds optional and separate. `TERRALITE_BUILD_MPI=ON` enables `TerraLiteMPI` and its MPI/GLM dependencies. |
+| `README.md` | Ubuntu/WSL build, VM deployment, cluster launch, output download, and GUI import workflow. |
+
+The MPI executable does not create an OpenGL context. This keeps graphics and UI work out of the cluster ranks and lets the output be inspected later in the existing desktop application.
+
+## Runtime sequence
+
+1. `MPI_Init` starts the process group. Each process obtains its rank and the total rank count.
+2. Rank 0 parses the options (`--algorithm`, `--resolution`, and, for Voronoi, `--cells`, `--points-per-cell`, and `--seed`). It broadcasts the parse result so all ranks either continue or exit consistently.
+3. Rank 0 broadcasts the selected algorithm and dimensions, seed, and output path to the other ranks.
+4. For Voronoi only, rank 0 generates the seeded feature-point coordinates and broadcasts them. Perlin values are a deterministic function of pixel coordinates, so Perlin needs no feature-point data or random seed.
+5. All ranks derive the same row partition and wait at the pre-compute barrier.
+6. Each rank calculates its assigned rows independently.
+7. `MPI_Gatherv` sends the variable-sized row blocks to rank 0. A barrier completes the timed compute-and-gather section.
+8. Rank 0 normalizes the complete float heightmap to approximately `[-0.5, 0.5]`, maps it to 8-bit grayscale, and writes the PNG.
+9. The PNG can be downloaded from the launch VM and imported with **File > Open** in TerraLite.
+
+## Work partition and data ownership
+
+For resolution `N` and `P` MPI ranks, rows are distributed contiguously and as evenly as possible:
+
+```text
+rowsPerRank(r) = floor(N / P) + (r < N mod P ? 1 : 0)
+firstRow(r)    = sum(rowsPerRank(k), k = 0 .. r-1)
+```
+
+The first `N mod P` ranks receive one extra row. Rank 0 is both coordinator and a compute rank; there is no separate idle master. Every pixel belongs to exactly one rank, so the compute phase requires no shared writes or locks. If there are more ranks than rows, some ranks receive zero rows.
+
+Each rank stores only its local height rows during computation. Rank 0 allocates the full height field for the gather and output, so the final assembly and PNG writing are centralized.
+
+## Algorithm details
+
+### Voronoi ridges
+
+- Rank 0 uses the requested seed with `std::mt19937_64` to create the feature points, then broadcasts their coordinates.
+- Each output pixel independently computes its nearest and second-nearest feature-point distances. Distances wrap at the map edges, producing a periodic/toroidal field.
+- The raw ridge value is the nearest squared distance minus the second-nearest squared distance.
+- After gathering, rank 0 performs one global normalization. This must happen after all rows arrive so every rank uses the same min/max range.
+- The MPI path's seed makes its input reproducible. The desktop Voronoi path currently obtains its seed from `std::random_device`, so its feature-point layout is not controlled by the MPI command-line seed.
+
+### Perlin noise
+
+- Each pixel is sampled at `(x * 0.01, y * 0.01)` using GLM's `glm::perlin`.
+- The sample depends only on its coordinates, so ranks can compute separate rows without communication during the compute phase.
+- The same per-pixel function is used by the desktop and MPI implementations. Rank 0 still performs global normalization after gathering.
+- `--seed`, `--cells`, and `--points-per-cell` do not affect Perlin output.
+
+### Image output
+
+The MPI program outputs a single-channel, 8-bit grayscale PNG, not a mesh or a full terrain project. The default output is `terrain_mpi.png`; use `--output` to choose another path. The current grayscale mapping is applied after height normalization.
+
+## Communication and performance characteristics
+
+- **Configuration:** a small number of broadcasts distribute the job settings and output path.
+- **Voronoi inputs:** feature-point coordinates are broadcast once per job. Perlin has no corresponding input broadcast.
+- **Results:** each rank sends its computed float rows to rank 0 with `MPI_Gatherv`.
+- **Compute complexity:** Perlin is proportional to the number of pixels, `O(N^2)`. Voronoi is proportional to pixels times feature points, `O(N^2 F)`, where `F = cellsPerAxis^2 * pointsPerCell`.
+- **Central work:** rank 0 normalizes and encodes the complete image. Gathering, normalization, and file output can limit scaling as compute is distributed across more ranks.
+- **Timing:** the printed “Compute and gather time” covers the distributed calculation and gather/synchronization section. It excludes rank 0's later normalization and PNG writing, so it is not the full end-to-end job time.
+- **Current parallel model:** MPI distributes rows across processes/VMs. No explicit OpenMP or `std::thread` parallelism is implemented within a rank.
+
+One recorded cluster smoke run generated a 1024 x 1024 Voronoi image with six MPI ranks and reported 0.0363457 seconds for compute and gather. Treat this as a successful-run observation, not a speedup result: a comparable sequential measurement, repeated trials, and end-to-end timing are still required.
+
+## Build and deployment shape
+
+- Build `TerraLiteMPI` as a Linux executable in Ubuntu 24.04 (WSL 2 is suitable), with Open MPI installed. The MPI build is headless and can be selected with `TERRALITE_BUILD_GUI=OFF` and `TERRALITE_BUILD_MPI=ON`.
+- Copy the same executable to the path expected on every VM and ensure it is executable.
+- Launch it with the cluster machinefile. The documented six-rank setup uses the reachable `ens3` interface for Open MPI's TCP data and control traffic; the interface flags matter because the VMs also expose virtual/bridge interfaces.
+- Rank 0 writes the PNG in its working directory unless an output path is supplied. Download that file to the local machine to view or import it.
+
+See [README.md](./README.md) for the concrete build, copy, launch, download, and import commands.
+
+## What is and is not parallelized
+
+| Stage or feature | Current status |
+|---|---|
+| Voronoi height calculation | Distributed by MPI row partitions. |
+| Perlin height calculation | Distributed by MPI row partitions. |
+| Global normalization and PNG encoding | Rank 0 only, after gathering. |
+| GUI/OpenGL work and mesh construction | Remain in the desktop application; not distributed. |
+| Diamond-square | Not part of the MPI executable. Its iterative dependencies need stage-level synchronization and deterministic random values before safe distribution. |
+| Perturbation | Not part of the MPI executable. Bilinear samples need access to neighboring/source data, and displacement fields need consistent generation. |
+| Erosion | Not part of the MPI executable. The current in-place neighbor updates can conflict if naively run in parallel. |
+| Normals | Not part of the MPI executable. Central differences require neighboring height samples at partition boundaries. |
+| Full terrain pipeline and noise mixing | Not yet run end-to-end by MPI; the current CLI generates one selected heightmap algorithm at a time. |
+
+## Reliability and current limitations
+
+- This is a static partition: rows are assigned before computation and are not rescheduled dynamically.
+- Standard MPI execution is not fault tolerant here. A rank exception calls `MPI_Abort`; a failed VM/rank can terminate the job. There is no checkpointing, retry, or reassignment of unfinished rows.
+- Rank 0 must hold the full result for gathering, normalization, and PNG encoding. This limits the maximum useful resolution and can become a memory or communication bottleneck.
+- MPI collective counts are represented as `int`; input validation rejects resolutions whose image element count would exceed the supported count range.
+- The distributed executable has no built-in comparison harness or benchmark suite. Validate output equivalence at multiple rank counts and collect repeated sequential-versus-MPI measurements before reporting speedup.
+
+## Presentation points
+
+1. **Why rows?** Both current algorithms compute each pixel independently once their shared inputs are known, so contiguous row blocks are simple, balanced, and race-free.
+2. **Why MPI?** It distributes CPU work across separate VM processes and communicates only configuration/feature data and computed row blocks.
+3. **What is the coordinator?** Rank 0 also computes rows, then assembles, globally normalizes, and writes the image.
+4. **What is the current evidence?** Six ranks successfully generated a 1024 x 1024 image; the smoke-run timing is not a controlled speedup claim.
+5. **What remains?** Full-pipeline stages, systematic performance comparisons, and truthful recovery from a worker failure.
