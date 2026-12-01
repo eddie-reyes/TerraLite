@@ -90,6 +90,7 @@ For Voronoi and Perlin, each rank computes and stores its local height rows, and
 - The algorithm proceeds through repeated **diamond** and **square** phases. Within each phase, each updated point averages four neighbors and applies a seeded perturbation scaled by the current amplitude and the average.
 - Each rank updates only points whose rows fall in its balanced row partition. To keep neighbor reads correct across rank boundaries, all ranks maintain a replica of the full map.
 - After each diamond phase and each square phase, `MPI_Allgatherv` exchanges each rank's owned rows so every replica has the same inputs for the next phase. These collectives also provide the phase synchronization; the next phase does not start with stale data.
+- At the final `step == 1`, same-phase points can be neighbors. The shared kernel reads that phase from a snapshot so results do not depend on rank scheduling or row ownership.
 - Amplitude is multiplied by persistence after each pair of phases. The algorithm then follows the same final global normalization and PNG output path as the other modes.
 - The shared kernel is also used by the desktop implementation, which selects a fresh random seed per generation. MPI accepts a seed through `--seed`, making its result repeatable. This coordinate-keyed random stream preserves the existing stage formulas but does not reproduce the legacy global random-number sequence; exact GUI-to-MPI comparison is not exposed through the UI.
 
@@ -139,6 +140,7 @@ See [README.md](./README.md) for the concrete build, copy, launch, download, and
 - This is a static partition: rows are assigned before computation and are not rescheduled dynamically.
 - Standard MPI execution is not fault tolerant here. A rank exception calls `MPI_Abort`; a failed VM/rank can terminate the job. There is no checkpointing, retry, or reassignment of unfinished rows.
 - Rank 0 must hold the full result for gathering, normalization, and PNG encoding. Diamond-square additionally stores a full map on every rank and performs two full row exchanges per iteration, which can become a significant memory, communication, and scaling bottleneck.
+- An initial Diamond-square comparison using one versus six ranks produced different PNGs. The final-phase snapshot fix is in place; repeat the cluster comparison after rebuilding before treating rank-count equivalence as validated.
 - MPI collective counts are represented as `int`; input validation rejects resolutions whose image element count would exceed the supported count range.
 - The distributed executable has no built-in comparison harness or benchmark suite. Validate output equivalence at multiple rank counts and collect repeated sequential-versus-MPI measurements before reporting speedup.
 

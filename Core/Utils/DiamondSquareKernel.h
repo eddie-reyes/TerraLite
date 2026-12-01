@@ -99,6 +99,13 @@ namespace Terrain
         ValidateDiamondSquareRows(heights, resolution, firstRow, rowCount, step, amplitude, stage);
         const int half = step / 2 == 0 ? 1 : step / 2;
         const int endRow = firstRow + rowCount;
+        std::vector<float> phaseSnapshot;
+        if (step == 1)
+        {
+            // At this final step, points in the same phase can read one another.
+            phaseSnapshot = heights;
+        }
+        const std::vector<float>& source = step == 1 ? phaseSnapshot : heights;
 
         for (int y = half; y < resolution; y += step)
         {
@@ -107,10 +114,10 @@ namespace Terrain
 
             for (int x = half; x < resolution; x += step)
             {
-                const float a = DiamondSquareAt(heights, resolution, x - half, y - half);
-                const float b = DiamondSquareAt(heights, resolution, x + half, y - half);
-                const float c = DiamondSquareAt(heights, resolution, x - half, y + half);
-                const float d = DiamondSquareAt(heights, resolution, x + half, y + half);
+                const float a = DiamondSquareAt(source, resolution, x - half, y - half);
+                const float b = DiamondSquareAt(source, resolution, x + half, y - half);
+                const float c = DiamondSquareAt(source, resolution, x - half, y + half);
+                const float d = DiamondSquareAt(source, resolution, x + half, y + half);
                 const float average = 0.25f * (a + b + c + d);
                 const float offset =
                     DiamondSquareRandomSigned(seed, stage, x, y, 1) * amplitude * average;
@@ -132,6 +139,12 @@ namespace Terrain
         ValidateDiamondSquareRows(heights, resolution, firstRow, rowCount, step, amplitude, stage);
         const int half = step / 2 == 0 ? 1 : step / 2;
         const int endRow = firstRow + rowCount;
+        std::vector<float> phaseSnapshot;
+        if (step == 1)
+        {
+            phaseSnapshot = heights;
+        }
+        const std::vector<float>& source = step == 1 ? phaseSnapshot : heights;
 
         for (int y = 0; y < resolution; y += half)
         {
@@ -141,10 +154,10 @@ namespace Terrain
             const int startX = ((y / half) % 2 == 0) ? half : 0;
             for (int x = startX; x < resolution; x += step)
             {
-                const float a = DiamondSquareAt(heights, resolution, x - half, y);
-                const float b = DiamondSquareAt(heights, resolution, x + half, y);
-                const float c = DiamondSquareAt(heights, resolution, x, y - half);
-                const float d = DiamondSquareAt(heights, resolution, x, y + half);
+                const float a = DiamondSquareAt(source, resolution, x - half, y);
+                const float b = DiamondSquareAt(source, resolution, x + half, y);
+                const float c = DiamondSquareAt(source, resolution, x, y - half);
+                const float d = DiamondSquareAt(source, resolution, x, y + half);
                 const float average = 0.25f * (a + b + c + d);
                 const float offset =
                     DiamondSquareRandomSigned(seed, stage, x, y, 2) * amplitude * average;
