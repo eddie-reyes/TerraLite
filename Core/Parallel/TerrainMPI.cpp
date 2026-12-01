@@ -1,5 +1,8 @@
 #include "../Utils/DiamondSquareKernel.h"
+#include "../Utils/ErosionKernel.h"
+#include "../Utils/MixedHeightKernel.h"
 #include "../Utils/NormalKernel.h"
+#include "../Utils/PerturbKernel.h"
 #include "../Utils/PerlinKernel.h"
 #include "../Utils/VoronoiKernel.h"
 #include "../Vendor/stb_image_write.h"
@@ -23,7 +26,8 @@ namespace
     {
         Voronoi,
         Perlin,
-        DiamondSquare
+        DiamondSquare,
+        Mixed
     };
 
     struct Options
@@ -33,10 +37,18 @@ namespace
         int pointsPerCell = 1;
         float amplitude = 0.5f;
         float persistence = 0.666f;
+        float diamondSquareMix = 0.666f;
+        float voronoiMix = 0.333f;
         Algorithm algorithm = Algorithm::Voronoi;
         unsigned long long seed = 1;
         std::string outputPath = "terrain_mpi.png";
         std::string normalOutputPath;
+        bool perturb = false;
+        float perturbDisplacement = 0.25f;
+        bool erosion = false;
+        int erosionIterations = 50;
+        float erosionTalus = 4.0f;
+        float erosionStrength = 0.25f;
     };
 
     enum class ParseResult
@@ -50,13 +62,18 @@ namespace
     {
         std::cout
             << "Usage: " << executable
-            << " [--algorithm voronoi|perlin|diamond-square] [--resolution N]"
+            << " [--algorithm voronoi|perlin|diamond-square|mixed] [--resolution N]"
             << " [--cells N] [--points-per-cell N] [--seed N]"
-            << " [--amplitude N] [--persistence N] [--output path]"
-            << " [--normal-output path]\n"
+            << " [--amplitude N] [--persistence N] [--diamond-square-mix N]"
+            << " [--voronoi-mix N] [--output path]"
+            << " [--normal-output path] [--perturb]"
+            << " [--erosion] [--erosion-iterations N] [--erosion-talus N]"
+            << " [--erosion-strength N] [--perturb-displacement N]\n"
             << "Defaults: algorithm=voronoi, resolution=512, cells=4, points-per-cell=1,"
             << " seed=1, amplitude=0.5, persistence=0.666,"
-            << " output=terrain_mpi.png; normal output is optional\n";
+            << " mixed weights=0.666 diamond-square and 0.333 Voronoi,"
+            << " output=terrain_mpi.png; normal output, perturbation, and erosion are optional;"
+            << " perturb displacement=0.25, erosion iterations=50, talus=4, strength=0.25\n";
     }
 
     bool ParseInteger(const char* text, int& value)
@@ -89,6 +106,16 @@ namespace
             const std::string argument(argv[i]);
             if (argument == "--help" || argument == "-h")
                 return ParseResult::Help;
+            if (argument == "--perturb")
+            {
+                options.perturb = true;
+                continue;
+            }
+            if (argument == "--erosion")
+            {
+                options.erosion = true;
+                continue;
+            }
 
             if (i + 1 >= argc)
             {
@@ -106,10 +133,12 @@ namespace
                     options.algorithm = Algorithm::Perlin;
                 else if (algorithm == "diamond-square")
                     options.algorithm = Algorithm::DiamondSquare;
+                else if (algorithm == "mixed")
+                    options.algorithm = Algorithm::Mixed;
                 else
                 {
                     std::cerr << "Unknown algorithm: " << value
-                              << ". Choose voronoi, perlin, or diamond-square.\n";
+                              << ". Choose voronoi, perlin, diamond-square, or mixed.\n";
                     return ParseResult::Error;
                 }
             }
@@ -161,6 +190,54 @@ namespace
                     return ParseResult::Error;
                 }
             }
+            else if (argument == "--diamond-square-mix")
+            {
+                if (!ParseFloat(value, options.diamondSquareMix))
+                {
+                    std::cerr << "Invalid Diamond-square mix: " << value << ".\n";
+                    return ParseResult::Error;
+                }
+            }
+            else if (argument == "--voronoi-mix")
+            {
+                if (!ParseFloat(value, options.voronoiMix))
+                {
+                    std::cerr << "Invalid Voronoi mix: " << value << ".\n";
+                    return ParseResult::Error;
+                }
+            }
+            else if (argument == "--perturb-displacement")
+            {
+                if (!ParseFloat(value, options.perturbDisplacement))
+                {
+                    std::cerr << "Invalid perturbation displacement: " << value << ".\n";
+                    return ParseResult::Error;
+                }
+            }
+            else if (argument == "--erosion-iterations")
+            {
+                if (!ParseInteger(value, options.erosionIterations))
+                {
+                    std::cerr << "Invalid erosion iteration count: " << value << ".\n";
+                    return ParseResult::Error;
+                }
+            }
+            else if (argument == "--erosion-talus")
+            {
+                if (!ParseFloat(value, options.erosionTalus))
+                {
+                    std::cerr << "Invalid erosion talus: " << value << ".\n";
+                    return ParseResult::Error;
+                }
+            }
+            else if (argument == "--erosion-strength")
+            {
+                if (!ParseFloat(value, options.erosionStrength))
+                {
+                    std::cerr << "Invalid erosion strength: " << value << ".\n";
+                    return ParseResult::Error;
+                }
+            }
             else if (argument == "--output")
             {
                 options.outputPath = value;
@@ -191,6 +268,31 @@ namespace
             std::cerr << "Resolution must be positive.\n";
             return ParseResult::Error;
         }
+        if (options.perturb && options.resolution < 2)
+        {
+            std::cerr << "Perturbation requires a resolution of at least two.\n";
+            return ParseResult::Error;
+        }
+        if (options.perturbDisplacement < 0.0f || options.perturbDisplacement > 1.0f)
+        {
+            std::cerr << "Perturbation displacement must be between zero and one.\n";
+            return ParseResult::Error;
+        }
+        if (options.erosionIterations < 1 || options.erosionIterations > 100)
+        {
+            std::cerr << "Erosion iterations must be between one and one hundred.\n";
+            return ParseResult::Error;
+        }
+        if (options.erosionTalus < 0.0f || options.erosionTalus > 16.0f)
+        {
+            std::cerr << "Erosion talus must be between zero and sixteen.\n";
+            return ParseResult::Error;
+        }
+        if (options.erosionStrength < 0.0f || options.erosionStrength > 1.0f)
+        {
+            std::cerr << "Erosion strength must be between zero and one.\n";
+            return ParseResult::Error;
+        }
 
         const size_t resolution = static_cast<size_t>(options.resolution);
         if (resolution > static_cast<size_t>(INT_MAX) / resolution)
@@ -211,7 +313,20 @@ namespace
             return ParseResult::Error;
         }
 
-        if (options.algorithm == Algorithm::Voronoi)
+        if (options.diamondSquareMix < 0.0f || options.diamondSquareMix > 1.0f ||
+            options.voronoiMix < 0.0f || options.voronoiMix > 1.0f)
+        {
+            std::cerr << "Mixed-algorithm weights must be between zero and one.\n";
+            return ParseResult::Error;
+        }
+        if (options.algorithm == Algorithm::Mixed &&
+            options.diamondSquareMix == 0.0f && options.voronoiMix == 0.0f)
+        {
+            std::cerr << "At least one mixed-algorithm weight must be non-zero.\n";
+            return ParseResult::Error;
+        }
+
+        if (options.algorithm == Algorithm::Voronoi || options.algorithm == Algorithm::Mixed)
         {
             if (options.cellsPerAxis <= 0 || options.pointsPerCell <= 0)
             {
@@ -235,9 +350,12 @@ namespace
                 return ParseResult::Error;
             }
         }
-        else if (options.algorithm == Algorithm::DiamondSquare)
+        if (options.algorithm == Algorithm::DiamondSquare ||
+            options.algorithm == Algorithm::Mixed || options.perturb)
         {
-            if (options.resolution < 2)
+            if ((options.algorithm == Algorithm::DiamondSquare ||
+                 options.algorithm == Algorithm::Mixed) &&
+                options.resolution < 2)
             {
                 std::cerr << "Diamond-square resolution must be at least two.\n";
                 return ParseResult::Error;
@@ -245,7 +363,8 @@ namespace
             if (options.amplitude < 0.0f || options.amplitude > 1.0f ||
                 options.persistence < 0.0f || options.persistence > 1.0f)
             {
-                std::cerr << "Diamond-square amplitude and persistence must be between zero and one.\n";
+                std::cerr << "Diamond-square amplitude and persistence must be between zero and one "
+                             "when generating terrain or perturbation fields.\n";
                 return ParseResult::Error;
             }
         }
@@ -269,6 +388,57 @@ namespace
         return ParseResult::Success;
     }
 
+    std::vector<float> GenerateDistributedDiamondSquare(
+        int resolution,
+        float amplitude,
+        float persistence,
+        unsigned long long seed,
+        int rank,
+        int firstRow,
+        int localRowCount,
+        const std::vector<int>& valueCounts,
+        const std::vector<int>& valueDisplacements)
+    {
+        std::vector<float> heights =
+            Terrain::InitializeDiamondSquareHeightMap(resolution, seed);
+
+        auto synchronizeRows = [&]()
+        {
+            const auto rowBegin = heights.begin() + valueDisplacements[rank];
+            std::vector<float> localRows(rowBegin, rowBegin + valueCounts[rank]);
+            MPI_Allgatherv(
+                localRows.data(),
+                valueCounts[rank],
+                MPI_FLOAT,
+                heights.data(),
+                valueCounts.data(),
+                valueDisplacements.data(),
+                MPI_FLOAT,
+                MPI_COMM_WORLD);
+        };
+
+        int step = resolution;
+        int stage = 0;
+        while (step >= 1)
+        {
+            Terrain::ApplyDiamondStepRows(
+                heights, resolution, firstRow, localRowCount,
+                step, amplitude, seed, stage);
+            synchronizeRows();
+
+            Terrain::ApplySquareStepRows(
+                heights, resolution, firstRow, localRowCount,
+                step, amplitude, seed, stage);
+            synchronizeRows();
+
+            amplitude *= persistence;
+            step /= 2;
+            ++stage;
+        }
+
+        return heights;
+    }
+
     int Run(int argc, char** argv, int rank, int processCount)
     {
         Options options;
@@ -284,8 +454,8 @@ namespace
             return parseStatus == static_cast<int>(ParseResult::Help) ? 0 : 2;
         }
 
-        int config[4]{};
-        float diamondSquareParameters[2]{};
+        int config[7]{};
+        float parameters[7]{};
         unsigned long long seed = 0;
         int outputPathLength = 0;
         int normalOutputPathLength = 0;
@@ -295,15 +465,23 @@ namespace
             config[1] = options.cellsPerAxis;
             config[2] = options.pointsPerCell;
             config[3] = static_cast<int>(options.algorithm);
-            diamondSquareParameters[0] = options.amplitude;
-            diamondSquareParameters[1] = options.persistence;
+            config[4] = options.perturb ? 1 : 0;
+            config[5] = options.erosion ? 1 : 0;
+            config[6] = options.erosionIterations;
+            parameters[0] = options.amplitude;
+            parameters[1] = options.persistence;
+            parameters[2] = options.perturbDisplacement;
+            parameters[3] = options.erosionTalus;
+            parameters[4] = options.erosionStrength;
+            parameters[5] = options.diamondSquareMix;
+            parameters[6] = options.voronoiMix;
             seed = options.seed;
             outputPathLength = static_cast<int>(options.outputPath.size());
             normalOutputPathLength = static_cast<int>(options.normalOutputPath.size());
         }
 
-        MPI_Bcast(config, 4, MPI_INT, 0, MPI_COMM_WORLD);
-        MPI_Bcast(diamondSquareParameters, 2, MPI_FLOAT, 0, MPI_COMM_WORLD);
+        MPI_Bcast(config, 7, MPI_INT, 0, MPI_COMM_WORLD);
+        MPI_Bcast(parameters, 7, MPI_FLOAT, 0, MPI_COMM_WORLD);
         MPI_Bcast(&seed, 1, MPI_UNSIGNED_LONG_LONG, 0, MPI_COMM_WORLD);
         MPI_Bcast(&outputPathLength, 1, MPI_INT, 0, MPI_COMM_WORLD);
         MPI_Bcast(&normalOutputPathLength, 1, MPI_INT, 0, MPI_COMM_WORLD);
@@ -327,12 +505,20 @@ namespace
         options.cellsPerAxis = config[1];
         options.pointsPerCell = config[2];
         options.algorithm = static_cast<Algorithm>(config[3]);
-        options.amplitude = diamondSquareParameters[0];
-        options.persistence = diamondSquareParameters[1];
+        options.perturb = config[4] != 0;
+        options.erosion = config[5] != 0;
+        options.erosionIterations = config[6];
+        options.amplitude = parameters[0];
+        options.persistence = parameters[1];
+        options.perturbDisplacement = parameters[2];
+        options.erosionTalus = parameters[3];
+        options.erosionStrength = parameters[4];
+        options.diamondSquareMix = parameters[5];
+        options.voronoiMix = parameters[6];
         options.seed = seed;
 
         std::vector<float> features;
-        if (options.algorithm == Algorithm::Voronoi)
+        if (options.algorithm == Algorithm::Voronoi || options.algorithm == Algorithm::Mixed)
         {
             const size_t featureCount =
                 static_cast<size_t>(options.cellsPerAxis) * options.cellsPerAxis * options.pointsPerCell;
@@ -365,47 +551,73 @@ namespace
         }
 
         const int localRowCount = rowCounts[rank];
+        const size_t heightCount =
+            static_cast<size_t>(options.resolution) * options.resolution;
         MPI_Barrier(MPI_COMM_WORLD);
         const double startTime = MPI_Wtime();
         std::vector<float> heights;
         if (options.algorithm == Algorithm::DiamondSquare)
         {
-            heights = Terrain::InitializeDiamondSquareHeightMap(options.resolution, options.seed);
+            heights = GenerateDistributedDiamondSquare(
+                options.resolution,
+                options.amplitude,
+                options.persistence,
+                options.seed,
+                rank,
+                rowStarts[rank],
+                localRowCount,
+                valueCounts,
+                valueDisplacements);
+        }
+        else if (options.algorithm == Algorithm::Mixed)
+        {
+            heights = GenerateDistributedDiamondSquare(
+                options.resolution,
+                options.amplitude,
+                options.persistence,
+                options.seed,
+                rank,
+                rowStarts[rank],
+                localRowCount,
+                valueCounts,
+                valueDisplacements);
 
-            auto synchronizeRows = [&]()
-            {
-                const auto rowBegin = heights.begin() + valueDisplacements[rank];
-                std::vector<float> localRows(rowBegin, rowBegin + valueCounts[rank]);
-                MPI_Allgatherv(
-                    localRows.data(),
-                    valueCounts[rank],
-                    MPI_FLOAT,
-                    heights.data(),
-                    valueCounts.data(),
-                    valueDisplacements.data(),
-                    MPI_FLOAT,
-                    MPI_COMM_WORLD);
-            };
+            const std::vector<float> localVoronoiHeights = Terrain::ComputeVoronoiRows(
+                options.resolution,
+                features,
+                rowStarts[rank],
+                localRowCount);
+            std::vector<float> voronoiHeights(heightCount);
+            MPI_Allgatherv(
+                localVoronoiHeights.data(),
+                valueCounts[rank],
+                MPI_FLOAT,
+                voronoiHeights.data(),
+                valueCounts.data(),
+                valueDisplacements.data(),
+                MPI_FLOAT,
+                MPI_COMM_WORLD);
 
-            int step = options.resolution;
-            int stage = 0;
-            float amplitude = options.amplitude;
-            while (step >= 1)
-            {
-                Terrain::ApplyDiamondStepRows(
-                    heights, options.resolution, rowStarts[rank], localRowCount,
-                    step, amplitude, options.seed, stage);
-                synchronizeRows();
-
-                Terrain::ApplySquareStepRows(
-                    heights, options.resolution, rowStarts[rank], localRowCount,
-                    step, amplitude, options.seed, stage);
-                synchronizeRows();
-
-                amplitude *= options.persistence;
-                step /= 2;
-                ++stage;
-            }
+            Terrain::NormalizeHeightMap(heights);
+            Terrain::NormalizeHeightMap(voronoiHeights);
+            const std::vector<float> localMixedHeights = Terrain::MixHeightRows(
+                heights,
+                voronoiHeights,
+                options.resolution,
+                rowStarts[rank],
+                localRowCount,
+                options.diamondSquareMix,
+                options.voronoiMix);
+            MPI_Allgatherv(
+                localMixedHeights.data(),
+                valueCounts[rank],
+                MPI_FLOAT,
+                heights.data(),
+                valueCounts.data(),
+                valueDisplacements.data(),
+                MPI_FLOAT,
+                MPI_COMM_WORLD);
+            Terrain::NormalizeHeightMap(heights);
         }
         else
         {
@@ -433,7 +645,138 @@ namespace
         if (rank == 0)
         {
             computeAndCommunicationSeconds = MPI_Wtime() - startTime;
+            if (options.algorithm != Algorithm::Mixed)
+                Terrain::NormalizeHeightMap(heights);
+        }
+
+        auto broadcastHeights = [&]()
+        {
+            if (rank != 0)
+                heights.resize(heightCount);
+            MPI_Bcast(heights.data(), static_cast<int>(heightCount), MPI_FLOAT, 0, MPI_COMM_WORLD);
+        };
+
+        double perturbComputeAndCommunicationSeconds = 0.0;
+        if (options.perturb)
+        {
+            const double perturbStartTime = MPI_Wtime();
+            broadcastHeights();
+
+            const unsigned long long noiseXSeed =
+                Terrain::MixDiamondSquareKey(options.seed ^ 0x7065727475726258ULL);
+            const unsigned long long noiseYSeed =
+                Terrain::MixDiamondSquareKey(options.seed ^ 0x7065727475726259ULL);
+            std::vector<float> noiseX = GenerateDistributedDiamondSquare(
+                options.resolution,
+                options.amplitude,
+                options.persistence,
+                noiseXSeed,
+                rank,
+                rowStarts[rank],
+                localRowCount,
+                valueCounts,
+                valueDisplacements);
+            std::vector<float> noiseY = GenerateDistributedDiamondSquare(
+                options.resolution,
+                options.amplitude,
+                options.persistence,
+                noiseYSeed,
+                rank,
+                rowStarts[rank],
+                localRowCount,
+                valueCounts,
+                valueDisplacements);
+            Terrain::NormalizeHeightMap(noiseX);
+            Terrain::NormalizeHeightMap(noiseY);
+
+            const float maximumDisplacement =
+                options.perturbDisplacement * options.resolution * 0.5f;
+            const std::vector<float> localHeights = Terrain::ComputePerturbedRows(
+                heights,
+                noiseX,
+                noiseY,
+                options.resolution,
+                rowStarts[rank],
+                localRowCount,
+                maximumDisplacement);
+            MPI_Allgatherv(
+                localHeights.data(),
+                valueCounts[rank],
+                MPI_FLOAT,
+                heights.data(),
+                valueCounts.data(),
+                valueDisplacements.data(),
+                MPI_FLOAT,
+                MPI_COMM_WORLD);
             Terrain::NormalizeHeightMap(heights);
+            MPI_Barrier(MPI_COMM_WORLD);
+            if (rank == 0)
+                perturbComputeAndCommunicationSeconds = MPI_Wtime() - perturbStartTime;
+        }
+
+        double erosionComputeAndCommunicationSeconds = 0.0;
+        if (options.erosion)
+        {
+            const double erosionStartTime = MPI_Wtime();
+            broadcastHeights();
+            const float talus = options.erosionTalus * 0.5f /
+                static_cast<float>(options.resolution);
+            std::vector<float> transferAmounts(heightCount);
+            std::vector<unsigned char> transferDirections(heightCount);
+            std::vector<float> nextHeights(heightCount);
+
+            for (int iteration = 0; iteration < options.erosionIterations; ++iteration)
+            {
+                const Terrain::ErosionTransfers localTransfers =
+                    Terrain::ComputeErosionTransfersRows(
+                        heights,
+                        options.resolution,
+                        rowStarts[rank],
+                        localRowCount,
+                        talus,
+                        options.erosionStrength);
+                MPI_Allgatherv(
+                    localTransfers.amounts.data(),
+                    valueCounts[rank],
+                    MPI_FLOAT,
+                    transferAmounts.data(),
+                    valueCounts.data(),
+                    valueDisplacements.data(),
+                    MPI_FLOAT,
+                    MPI_COMM_WORLD);
+                MPI_Allgatherv(
+                    localTransfers.directions.data(),
+                    valueCounts[rank],
+                    MPI_UNSIGNED_CHAR,
+                    transferDirections.data(),
+                    valueCounts.data(),
+                    valueDisplacements.data(),
+                    MPI_UNSIGNED_CHAR,
+                    MPI_COMM_WORLD);
+
+                const std::vector<float> localHeights = Terrain::ApplyErosionRows(
+                    heights,
+                    transferAmounts,
+                    transferDirections,
+                    options.resolution,
+                    rowStarts[rank],
+                    localRowCount);
+                MPI_Allgatherv(
+                    localHeights.data(),
+                    valueCounts[rank],
+                    MPI_FLOAT,
+                    nextHeights.data(),
+                    valueCounts.data(),
+                    valueDisplacements.data(),
+                    MPI_FLOAT,
+                    MPI_COMM_WORLD);
+                heights.swap(nextHeights);
+            }
+
+            Terrain::NormalizeHeightMap(heights);
+            MPI_Barrier(MPI_COMM_WORLD);
+            if (rank == 0)
+                erosionComputeAndCommunicationSeconds = MPI_Wtime() - erosionStartTime;
         }
 
         std::vector<float> normals;
@@ -441,10 +784,7 @@ namespace
         if (!options.normalOutputPath.empty())
         {
             const double normalStartTime = MPI_Wtime();
-            const size_t heightCount = static_cast<size_t>(options.resolution) * options.resolution;
-            if (rank != 0)
-                heights.resize(heightCount);
-            MPI_Bcast(heights.data(), static_cast<int>(heightCount), MPI_FLOAT, 0, MPI_COMM_WORLD);
+            broadcastHeights();
 
             std::vector<int> normalCounts(processCount);
             std::vector<int> normalDisplacements(processCount);
@@ -526,20 +866,35 @@ namespace
             {
                 std::cout << "Generated " << options.resolution << "x" << options.resolution
                           << (options.algorithm == Algorithm::Voronoi ? " Voronoi" :
-                              options.algorithm == Algorithm::Perlin ? " Perlin" : " Diamond-square")
+                              options.algorithm == Algorithm::Perlin ? " Perlin" :
+                              options.algorithm == Algorithm::DiamondSquare ? " Diamond-square" : " Mixed")
                           << " heightmap with " << processCount << " MPI ranks.\n"
                           << "Compute and communication time: " << computeAndCommunicationSeconds << " seconds.\n";
                 if (!options.normalOutputPath.empty())
                     std::cout << "Normal compute and communication time: "
                               << normalComputeAndCommunicationSeconds << " seconds.\n"
                               << "Normal output: " << options.normalOutputPath << "\n";
+                if (options.perturb)
+                    std::cout << "Perturb compute and communication time: "
+                              << perturbComputeAndCommunicationSeconds << " seconds.\n"
+                              << "Perturb displacement: " << options.perturbDisplacement << "\n";
+                if (options.erosion)
+                    std::cout << "Erosion compute and communication time: "
+                              << erosionComputeAndCommunicationSeconds << " seconds.\n"
+                              << "Erosion iterations: " << options.erosionIterations << "\n"
+                              << "Erosion talus: " << options.erosionTalus << "\n"
+                              << "Erosion strength: " << options.erosionStrength << "\n";
                 if (options.algorithm != Algorithm::Perlin)
                     std::cout << "Seed: " << options.seed << "\n";
-                if (options.algorithm == Algorithm::DiamondSquare)
+                if (options.algorithm == Algorithm::DiamondSquare ||
+                    options.algorithm == Algorithm::Mixed)
                 {
                     std::cout << "Amplitude: " << options.amplitude << "\n"
                               << "Persistence: " << options.persistence << "\n";
                 }
+                if (options.algorithm == Algorithm::Mixed)
+                    std::cout << "Diamond-square mix: " << options.diamondSquareMix << "\n"
+                              << "Voronoi mix: " << options.voronoiMix << "\n";
                 std::cout << "Output: " << options.outputPath << "\n";
             }
         }

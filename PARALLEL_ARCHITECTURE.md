@@ -4,7 +4,7 @@ This document describes the parallel implementation on `experimental/parallel` a
 
 ## Presentation summary
 
-TerraLite distributes terrain-height calculations across MPI ranks. Rank 0 reads the command-line configuration and coordinates the job; each rank owns a disjoint, contiguous set of image rows. Voronoi and Perlin results are gathered on rank 0; Diamond-square synchronizes the height field after each dependent phase. Rank 0 normalizes the complete field and writes a grayscale PNG. When `--normal-output` is supplied, ranks also compute normal rows from that normalized field and rank 0 writes an RGB normal-map PNG. The current executable supports Voronoi ridges, Perlin noise, and Diamond-square.
+TerraLite distributes terrain-height calculations across MPI ranks. Rank 0 reads the command-line configuration and coordinates the job; each rank owns a disjoint, contiguous set of image rows. Voronoi and Perlin rows are computed independently; Diamond-square synchronizes the height field after each dependent phase. The `mixed` base algorithm computes both Diamond-square and Voronoi in parallel, then mixes their row outputs before optional perturbation and erosion. Rank 0 writes a finalized grayscale PNG; when `--normal-output` is supplied, ranks compute normals from the final height field and rank 0 writes an RGB normal-map PNG.
 
 ```text
                          MPI job (same executable on all ranks)
@@ -15,7 +15,9 @@ User options ───────► │ Rank 0: configure and coordinate      
                       │   │  seeded feature points                │
                       │   ├─ distribute row ownership            │
                       │   ├─ gather / synchronize phases          │
-                      │   └─ normalize and write PNG              │
+                      │   ├─ optional perturb / erosion            │
+                      │   ├─ optional normal calculation           │
+                      │   └─ normalize and write PNGs              │
                       │                                          │
                       │ Rank 0 ... Rank P-1: compute own rows    │
                       └──────────────────────────────────────────┘
@@ -35,10 +37,13 @@ User options ───────► │ Rank 0: configure and coordinate      
 | `Core/Utils/VoronoiKernel.h` | Shared Voronoi feature generation, per-row ridge calculation, and global heightmap normalization. Used by both the GUI noise code and MPI program. |
 | `Core/Utils/PerlinKernel.h` | Shared per-pixel Perlin sampling function and row calculation. The GUI and MPI paths use the same sampling function. |
 | `Core/Utils/DiamondSquareKernel.h` | Shared seeded Diamond-square map initialization and row-owned diamond/square phase calculations. The MPI path synchronizes between phases; the GUI uses the same kernel serially. |
+| `Core/Utils/MixedHeightKernel.h` | Combines normalized Diamond-square and Voronoi fields for a row range using the configured mix weights. |
+| `Core/Utils/PerturbKernel.h` | Row-based bilinear sampling from an immutable, toroidal heightfield using two displacement maps. |
+| `Core/Utils/ErosionKernel.h` | Row-based snapshot erosion transfer selection and application of gathered, non-conflicting transfers. |
 | `Core/Utils/NormalKernel.h` | Shared central-difference normal calculation for a range of heightfield rows. The GUI uses the full-row path; MPI optionally distributes row ranges and gathers XYZ components. |
 | `Core/Utils/Noise.h` | Existing desktop noise operations. Its Voronoi, Perlin, and Diamond-square paths use shared kernels, but the GUI still runs these loops locally and serially. |
 | `CMakeLists.txt` | Keeps the GUI and MPI builds optional and separate. `TERRALITE_BUILD_MPI=ON` enables `TerraLiteMPI` and its MPI/GLM dependencies. |
-| `tests/NormalKernelTests.cpp` | Checks flat and sloped normals, edge sampling, and equality between full-heightfield and partitioned row calculations. |
+| `tests/NormalKernelTests.cpp` | Checks normal output, perturbation and erosion row partitioning, height conservation, and mixed-height weights. |
 | `README.md` | Ubuntu/WSL build, VM deployment, cluster launch, output download, and GUI import workflow. |
 
 The MPI executable does not create an OpenGL context. This keeps graphics and UI work out of the cluster ranks and lets the output be inspected later in the existing desktop application.
@@ -46,16 +51,18 @@ The MPI executable does not create an OpenGL context. This keeps graphics and UI
 ## Runtime sequence
 
 1. `MPI_Init` starts the process group. Each process obtains its rank and the total rank count.
-2. Rank 0 parses the options (`--algorithm` and `--resolution`; Voronoi also uses `--cells`, `--points-per-cell`, and `--seed`; Diamond-square uses `--seed`, `--amplitude`, and `--persistence`; `--normal-output` is optional). It broadcasts the parse result so all ranks either continue or exit consistently.
-3. Rank 0 broadcasts the selected algorithm, dimensions, algorithm parameters, seed, and output paths to the other ranks.
-4. For Voronoi only, rank 0 generates the seeded feature-point coordinates and broadcasts them. Perlin values are a deterministic function of pixel coordinates. Diamond-square uses the seed to initialize its corners and derive deterministic per-point perturbations.
+2. Rank 0 parses the options: one base `--algorithm` (`voronoi`, `perlin`, `diamond-square`, or `mixed`), dimensions, algorithm parameters, optional `--perturb` and `--erosion` settings, and output paths. It broadcasts the parse result so all ranks either continue or exit consistently.
+3. Rank 0 broadcasts the selected algorithm, dimensions, stage parameters, seed, and output paths to the other ranks.
+4. For Voronoi and mixed modes, rank 0 generates seeded feature-point coordinates and broadcasts them. Perlin values are a deterministic function of pixel coordinates. Diamond-square uses the seed to initialize its corners and derive deterministic per-point perturbations.
 5. All ranks derive the same row partition and wait at the pre-compute barrier.
-6. For Voronoi and Perlin, each rank calculates its assigned rows independently. `MPI_Gatherv` assembles these row blocks on rank 0.
+6. For Voronoi and Perlin, each rank calculates its assigned rows independently. `MPI_Gatherv` assembles these row blocks on rank 0. In mixed mode, all ranks compute Diamond-square through synchronized phases and calculate their Voronoi rows; `MPI_Allgatherv` replicates the Voronoi map, then ranks normalize both components, mix their owned output rows, and synchronize the mixed map.
 7. For Diamond-square, every rank holds a full copy of the height field for stencil reads. During each diamond or square phase, ranks modify only their owned rows; `MPI_Allgatherv` then synchronizes the updated row ranges to every rank before the next phase.
-8. A barrier completes the timed compute-and-communication section.
-9. Rank 0 normalizes the complete float heightmap to approximately `[-0.5, 0.5]`, maps it to 8-bit grayscale, and writes the heightmap PNG.
-10. If `--normal-output` was supplied, rank 0 broadcasts the normalized height field. Each rank computes central-difference normals for its owned rows, using the center height for neighbors beyond the image edge, then `MPI_Gatherv` assembles XYZ floats on rank 0. Rank 0 maps each component from `[-1, 1]` to `[0, 255]` and writes an RGB PNG.
-11. The PNG outputs can be downloaded from the launch VM; the heightmap can be imported with **File > Open** in TerraLite.
+8. A barrier completes the timed base-algorithm compute-and-communication section. Rank 0 normalizes gathered Voronoi, Perlin, and Diamond-square maps to approximately `[-0.5, 0.5]`; mixed mode normalizes its components and result identically on every rank.
+9. If `--perturb` is enabled, all ranks receive the base field. They generate two seeded Diamond-square displacement maps using the distributed row-phase kernel, bilinearly sample the immutable source field for owned rows, gather the perturbed rows on all ranks, and normalize the result.
+10. If `--erosion` is enabled, each iteration reads an immutable height snapshot. Ranks compute one downhill transfer per owned cell, `MPI_Allgatherv` assembles transfer amounts and directions, and ranks compute their owned next-height rows from that shared transfer set. A further `MPI_Allgatherv` synchronizes the new map before the next iteration. Rank ownership prevents conflicting writes; the fixed directional accumulation order makes row partitioning deterministic.
+11. Rank 0 encodes the final normalized height field as an 8-bit grayscale PNG.
+12. If `--normal-output` was supplied, ranks compute central-difference normals from the final normalized field and `MPI_Gatherv` assembles XYZ floats on rank 0. Rank 0 maps each component from `[-1, 1]` to `[0, 255]` and writes an RGB PNG.
+13. The PNG outputs can be downloaded from the launch VM; the heightmap can be imported with **File > Open** in TerraLite.
 
 ## Work partition and data ownership
 
@@ -68,7 +75,7 @@ firstRow(r)    = sum(rowsPerRank(k), k = 0 .. r-1)
 
 The first `N mod P` ranks receive one extra row. Rank 0 is both coordinator and a compute rank; there is no separate idle master. Every pixel belongs to exactly one rank, so the compute phase requires no shared writes or locks. If there are more ranks than rows, some ranks receive zero rows.
 
-For Voronoi and Perlin, each rank computes and stores its local height rows, and rank 0 allocates the full height field for the gather and output. Diamond-square is different: every rank stores the full height field so it can read neighbors across partition boundaries, but only the owner rank writes each row during a phase. This replicated-map design is straightforward and race-free, but costs more memory and communication.
+For Voronoi and Perlin, each rank computes and stores its local height rows, and rank 0 allocates the full height field for the gather and output. Diamond-square, perturbation, and erosion require every rank to store the full field for stencil or sampling reads, but only the owner rank writes each row in a phase. This replicated-map design is straightforward and race-free, but costs more memory and communication.
 
 ## Algorithm details
 
@@ -97,18 +104,37 @@ For Voronoi and Perlin, each rank computes and stores its local height rows, and
 - Amplitude is multiplied by persistence after each pair of phases. The algorithm then follows the same final global normalization and PNG output path as the other modes.
 - The shared kernel is also used by the desktop implementation, which selects a fresh random seed per generation. MPI accepts a seed through `--seed`, making its result repeatable. This coordinate-keyed random stream preserves the existing stage formulas but does not reproduce the legacy global random-number sequence; exact GUI-to-MPI comparison is not exposed through the UI.
 
+### Mixed Diamond-square and Voronoi
+
+- `--algorithm mixed` runs both base generators. Diamond-square assigns phase updates by row and synchronizes the full field; Voronoi computes disjoint rows from feature points generated once by rank 0.
+- Each component is normalized independently. `MixHeightRows` combines the weighted values for each rank's rows, followed by `MPI_Allgatherv` and final normalization. This mixing happens before optional perturbation and erosion.
+- `--diamond-square-mix` defaults to `0.666`; `--voronoi-mix` defaults to `0.333`. These match the GUI's configured weights. A fixed `--seed` makes both MPI patterns reproducible; the GUI still uses random seeds, so identical image output is not expected.
+
+### Perturbation
+
+- `--perturb` generates two deterministic Diamond-square displacement maps with seeds derived from the job seed. Both fields use the configured Diamond-square amplitude and persistence and are normalized before sampling.
+- Each rank reads the complete immutable source heightfield and displacement fields, then bilinearly samples its owned output rows. Sampling wraps at the map edges, matching the desktop `HeightMap` behavior.
+- `--perturb-displacement` is a fraction of the resolution; the normalized displacement field is scaled using the GUI's default Z scale of `0.5`. After row synchronization, all ranks normalize the resulting heightfield.
+
+### Erosion
+
+- `--erosion` enables a deterministic snapshot-based transfer model, with the GUI's default of 50 iterations. `--erosion-iterations`, `--erosion-talus`, and `--erosion-strength` control iteration count and transfer behavior.
+- In each iteration, every source cell reads only the common input snapshot and chooses its lowest diagonal Von Neumann neighbor using the same direction order as the desktop routine. Transfers occur only for positive drops at or below the talus threshold.
+- A cell subtracts its outgoing transfer and receives the sum of incoming transfers in fixed direction order. The total height is conserved before final normalization. This simultaneous update avoids the conflicting writes and rank-order dependencies of the desktop's in-place loop, so its output is not expected to match the old serial erosion output byte-for-byte.
+- Transfer data and next-height rows are synchronized each iteration. This is straightforward and deterministic but incurs multiple full-map collectives per iteration.
+
 ### Image output
 
-The MPI program outputs a single-channel, 8-bit grayscale PNG, not a mesh or a full terrain project. The default output is `terrain_mpi.png`; use `--output` to choose another path. The current grayscale mapping is applied after height normalization.
+The MPI program outputs a single-channel, 8-bit grayscale PNG for the final normalized heightfield, not a mesh or a full terrain project. The default output is `terrain_mpi.png`; use `--output` to choose another path. If `--normal-output` is supplied, it also writes an RGB normal map computed from that final heightfield.
 
 ## Communication and performance characteristics
 
 - **Configuration:** a small number of broadcasts distribute the job settings and output path.
 - **Voronoi inputs:** feature-point coordinates are broadcast once per job. Perlin has no corresponding input broadcast.
-- **Results:** Voronoi and Perlin send their computed float rows to rank 0 with `MPI_Gatherv`. Diamond-square synchronizes the complete map by exchanging row ranges with `MPI_Allgatherv` after each phase. Optional normal generation broadcasts the normalized full map to every rank and gathers three floats per vertex to rank 0.
-- **Compute complexity:** Perlin and normal calculation are proportional to the number of pixels, `O(N^2)`. Voronoi is proportional to pixels times feature points, `O(N^2 F)`, where `F = cellsPerAxis^2 * pointsPerCell`. Diamond-square performs `O(N^2)` point work across all levels, but synchronizes twice per level, or `O(log N)` full-map exchanges.
-- **Central work:** rank 0 normalizes and encodes the complete image. Gathering, normalization, and file output can limit scaling as compute is distributed across more ranks.
-- **Timing:** “Compute and communication time” covers height generation and its MPI communication/synchronization. When requested, “Normal compute and communication time” separately covers the normalized-height broadcast, distributed normal calculation, and gather. Both exclude rank 0's PNG encoding and writing, so neither is the full end-to-end job time.
+- **Results:** Voronoi and Perlin send their computed float rows to rank 0 with `MPI_Gatherv`. Mixed mode synchronizes Diamond-square phases, replicates Voronoi rows, then synchronizes the mixed rows. Perturbation distributes two Diamond-square maps and synchronizes perturbed rows. Each erosion iteration gathers transfer amounts, directions, and updated height rows. Optional normal generation gathers three floats per vertex to rank 0.
+- **Compute complexity:** Perlin, Voronoi mixing, perturbation sampling, each erosion iteration, and normal calculation are proportional to the number of pixels, `O(N^2)`, apart from Diamond-square displacement-map generation. Voronoi generation is proportional to pixels times feature points, `O(N^2 F)`, where `F = cellsPerAxis^2 * pointsPerCell`. Diamond-square performs `O(N^2)` point work across all levels, but synchronizes twice per level, or `O(log N)` full-map exchanges.
+- **Central work:** rank 0 normalizes the base field and encodes the complete output images. Post-processing ranks normalize identical replicated fields after synchronization. Gathering and file output can limit scaling as compute is distributed across more ranks.
+- **Timing:** “Compute and communication time” covers base height generation. Enabled perturbation and erosion stages report their own compute/communication times; “Normal compute and communication time” covers the final-height broadcast, normal calculation, and gather. All exclude rank 0's PNG encoding and writing.
 - **Current parallel model:** MPI distributes rows across processes/VMs. No explicit OpenMP or `std::thread` parallelism is implemented within a rank.
 
 One recorded cluster smoke run generated a 1024 x 1024 Voronoi image with six MPI ranks and reported 0.0363457 seconds for compute and gather. Treat this as a successful-run observation, not a speedup result: a comparable sequential measurement, repeated trials, and end-to-end timing are still required.
@@ -130,28 +156,30 @@ See [README.md](./README.md) for the concrete build, copy, launch, download, and
 |---|---|
 | Voronoi height calculation | Distributed by MPI row partitions. |
 | Perlin height calculation | Distributed by MPI row partitions. |
-| Global normalization and PNG encoding | Rank 0 only, after gathering. |
+| Global normalization and PNG encoding | Base maps are normalized after gathering or row synchronization; mixed and post-processed replicas normalize identically on all ranks. Rank 0 encodes PNGs. |
 | GUI/OpenGL work and mesh construction | Remain in the desktop application; not distributed. |
 | Diamond-square | Distributed by row ownership with deterministic, seeded values and full-map synchronization after each diamond and square phase. The replicated map is a correctness-first approach with significant communication overhead. |
-| Perturbation | Not part of the MPI executable. Bilinear samples need access to neighboring/source data, and displacement fields need consistent generation. |
-| Erosion | Not part of the MPI executable. The current in-place neighbor updates can conflict if naively run in parallel. |
+| Perturbation | Optional distributed stage using seeded Diamond-square displacement maps, immutable full-field reads, and row-owned bilinear sampling. |
+| Erosion | Optional deterministic snapshot stage. Ranks gather transfers and compute disjoint next-height rows; this differs from the GUI's ordered in-place update. |
 | Normals | Optional distributed stage. Each rank reads the broadcast full normalized height field, computes its owned rows with central differences, and returns XYZ values to rank 0. |
-| Full terrain pipeline and noise mixing | Not yet run end-to-end by MPI; the current CLI generates one selected heightmap algorithm at a time. |
+| Mixed base algorithm | Generates Diamond-square and Voronoi in parallel, mixes row outputs with configurable weights, and then allows optional perturbation and erosion. |
+| Post-processing pipeline | Optional perturbation then erosion can be applied after any base algorithm, including mixed. The weighted mix defaults match the GUI; fixed MPI seeds make output reproducible. |
 
 ## Reliability and current limitations
 
 - This is a static partition: rows are assigned before computation and are not rescheduled dynamically.
 - Standard MPI execution is not fault tolerant here. A rank exception calls `MPI_Abort`; a failed VM/rank can terminate the job. There is no checkpointing, retry, or reassignment of unfinished rows.
 - Rank 0 must hold the full result for gathering, normalization, and PNG encoding. Diamond-square additionally stores a full map on every rank and performs two full row exchanges per iteration, which can become a significant memory, communication, and scaling bottleneck.
-- Optional normal generation also replicates the full height field on every rank and gathers three floats per vertex on rank 0; its correctness is covered by local row-partition tests but the MPI path still needs cluster validation.
+- Optional normal generation also replicates the full height field on every rank and gathers three floats per vertex on rank 0. A local WSL run with mixed generation, custom weights, perturbation, three erosion iterations, and normal output produced byte-identical height and normal PNGs with one and six ranks. This is a focused single-host check, not multi-node cluster validation.
+- Perturbation and erosion also keep full heightfield replicas. Perturbation runs two distributed Diamond-square fields; erosion exchanges two transfer maps plus the updated heightfield on every iteration, so high iteration counts can be communication-heavy. The new MPI post-processing stages still need cluster validation.
 - The initial Diamond-square comparison using one versus six ranks produced different PNGs. After the final-phase snapshot fix, a 1024 x 1024 run with seed `1`, amplitude `0.5`, and persistence `0.666` produced byte-identical one-rank and six-rank PNGs (`cmp exit=0`). A white region was traced to the shared heightmap normalizer dereferencing the minimum-value iterator while mutating the vector; copying the minimum to a scalar fixed it. After rebuilding the cluster executable, the one-rank and six-rank PNGs remained byte-identical and both were visually confirmed correct.
 - MPI collective counts are represented as `int`; input validation rejects resolutions whose image element count would exceed the supported count range.
-- The distributed executable has no built-in comparison harness or benchmark suite. Validate output equivalence across more resolutions and rank counts, and collect repeated sequential-versus-MPI measurements before reporting speedup.
+- The distributed executable has no built-in comparison harness or benchmark suite. Validate output equivalence across more resolutions and multi-node rank counts, and collect repeated sequential-versus-MPI measurements before reporting speedup.
 
 ## Presentation points
 
-1. **Why rows?** Voronoi and Perlin compute pixels independently; Diamond-square assigns each phase's independent updates by row and synchronizes between dependent phases; normals use row ownership and shared height samples.
+1. **Why rows?** Voronoi and Perlin compute pixels independently; Diamond-square assigns each phase's independent updates by row and synchronizes between dependent phases; perturbation and normals use row-owned outputs; erosion synchronizes snapshot-based transfers and next-height rows.
 2. **Why MPI?** It distributes CPU work across separate VM processes and communicates only configuration/feature data and computed row blocks.
 3. **What is the coordinator?** Rank 0 also computes rows, then assembles, globally normalizes, and writes the image.
-4. **What is the current evidence?** Six ranks successfully generated a 1024 x 1024 Voronoi image, and the Perlin MPI path has compiled and run on the cluster with a visually plausible result. Neither observation is a controlled speedup claim.
-5. **What remains?** Cluster validation for normal output, communication optimization for Diamond-square and normals, other full-pipeline stages, systematic performance comparisons, and truthful recovery from a worker failure.
+4. **What is the current evidence?** Six ranks successfully generated a 1024 x 1024 Voronoi image, the Perlin MPI path ran on the cluster with a visually plausible result, and a local WSL run produced byte-identical mixed height and normal PNGs with one and six ranks while perturbation and erosion were enabled. These are correctness checks, not controlled speedup claims.
+5. **What remains?** Multi-node cluster validation and broader rank-count comparisons for mixed mode and post-processing; communication optimization for Diamond-square and post-processing; systematic performance comparisons; and truthful recovery from a worker failure.

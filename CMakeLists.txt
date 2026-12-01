@@ -40,7 +40,10 @@ if (TERRALITE_BUILD_MPI)
     add_executable(TerraLiteMPI
         Core/Parallel/TerrainMPI.cpp
         Core/Utils/DiamondSquareKernel.h
+        Core/Utils/ErosionKernel.h
+        Core/Utils/MixedHeightKernel.h
         Core/Utils/NormalKernel.h
+        Core/Utils/PerturbKernel.h
         Core/Utils/PerlinKernel.h
         Core/Utils/VoronoiKernel.h
         Core/Vendor/stb_image_write.cpp
