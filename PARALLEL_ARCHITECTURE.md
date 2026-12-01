@@ -140,9 +140,9 @@ See [README.md](./README.md) for the concrete build, copy, launch, download, and
 - This is a static partition: rows are assigned before computation and are not rescheduled dynamically.
 - Standard MPI execution is not fault tolerant here. A rank exception calls `MPI_Abort`; a failed VM/rank can terminate the job. There is no checkpointing, retry, or reassignment of unfinished rows.
 - Rank 0 must hold the full result for gathering, normalization, and PNG encoding. Diamond-square additionally stores a full map on every rank and performs two full row exchanges per iteration, which can become a significant memory, communication, and scaling bottleneck.
-- An initial Diamond-square comparison using one versus six ranks produced different PNGs. The final-phase snapshot fix is in place; repeat the cluster comparison after rebuilding before treating rank-count equivalence as validated.
+- The initial Diamond-square comparison using one versus six ranks produced different PNGs. After the final-phase snapshot fix, a 1024 x 1024 run with seed `1`, amplitude `0.5`, and persistence `0.666` produced byte-identical one-rank and six-rank PNGs (`cmp exit=0`). The shared heightmap normalizer was then fixed to copy the minimum value before mutating the vector; a local C++ diagnostic confirmed normalized values stay in `[-0.5, 0.5]`. Rebuild and recheck the cluster image to validate the visual fix.
 - MPI collective counts are represented as `int`; input validation rejects resolutions whose image element count would exceed the supported count range.
-- The distributed executable has no built-in comparison harness or benchmark suite. Validate output equivalence at multiple rank counts and collect repeated sequential-versus-MPI measurements before reporting speedup.
+- The distributed executable has no built-in comparison harness or benchmark suite. Validate output equivalence across more resolutions and rank counts, and collect repeated sequential-versus-MPI measurements before reporting speedup.
 
 ## Presentation points
 

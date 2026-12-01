@@ -105,11 +105,12 @@ namespace Terrain
             return;
 
         const auto [minimum, maximum] = std::minmax_element(heights.begin(), heights.end());
-        const float range = *maximum - *minimum;
+        const float minHeight = *minimum;
+        const float range = *maximum - minHeight;
         if (range <= 1e-8f)
             return;
 
         for (float& height : heights)
-            height = ((height - *minimum) / range) - 0.5f;
+            height = ((height - minHeight) / range) - 0.5f;
     }
 }
