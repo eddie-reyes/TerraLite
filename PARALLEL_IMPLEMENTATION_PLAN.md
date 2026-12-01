@@ -2,7 +2,7 @@
 
 ## Project fit
 
-TerraLite is a suitable candidate to propose for the capstone, subject to instructor approval. It already has a sequential CPU terrain-generation pipeline, and the independent per-vertex work provides opportunities for parallelization. The project must demonstrate more than local multithreading: the target is a genuinely distributed run across multiple physical or virtual nodes, with empirical performance results and recovery from a worker failure.
+The instructor has approved TerraLite for the capstone. The project has six remotely accessible Ubuntu 24.04.4 LTS VMs with Open MPI and a host machinefile. The target is a genuinely distributed run across multiple nodes, with empirical performance results and recovery from a worker failure.
 
 The current UI supports terrain resolutions up to 1024 x 1024. Profile the existing program before committing to the workload size or implementation scope; if a single generation is too short to benchmark reliably, add a repeatable batch mode for throughput measurements.
 
@@ -32,11 +32,13 @@ Terrain construction, noise generation, erosion, and normal calculation are impl
 
 ## Proposed architecture
 
-1. **Coordinator:** The TerraLite application owns the UI, OpenGL context, job configuration, task scheduling, result assembly, and final GPU upload.
-2. **Work queue:** A queue distributes uniquely identified work items, such as `(job ID, stage, tile ID, seed, settings)`, to workers. The queue protocol and deployment should be selected with the available course infrastructure.
-3. **Workers:** C++ worker processes or containers execute CPU-only stages. Workers should not create or use the OpenGL context.
-4. **Result assembly:** Workers return tile results and any required local statistics. The coordinator validates IDs, assembles the height field, performs global reductions, and starts dependent stages only after their inputs are ready.
-5. **Failure boundary:** A worker failure must not invalidate completed tiles. The coordinator retries unfinished work and publishes the terrain only after all required results have been validated.
+1. **MPI ranks:** Launch the same headless terrain executable on all six VMs with `mpirun` and the provided machinefile.
+2. **Root rank:** Rank 0 parses job options, creates and broadcasts seeded Voronoi feature points, gathers computed rows, normalizes the height field, and writes a PNG.
+3. **Worker ranks:** Each rank computes a disjoint, balanced range of rows. The initial implementation uses MPI broadcasts and `MPI_Gatherv`; workers do not need an OpenGL context.
+4. **GUI integration:** The existing desktop application remains separate and can import the generated grayscale PNG through its existing File > Open flow.
+5. **Failure boundary:** Standard MPI jobs commonly abort if a rank or node disappears. Verify fault-tolerance support in the installed Open MPI build; if resilient MPI is unavailable, use checkpointed job restart or another explicitly approved recovery mechanism rather than claiming in-job rank recovery.
+
+The preceding framework alternatives are historical; the selected implementation is Open MPI across the six Ubuntu VMs.
 
 Docker Swarm is one possible deployment for coordinator and worker containers on the course VMs. MPI is another possible implementation option, but failure recovery after an MPI rank fails may require additional checkpointing or restarting the job. Choose the framework based on course requirements and available resources.
 
@@ -59,7 +61,8 @@ Docker Swarm is one possible deployment for coordinator and worker containers on
 
 ### 3. Implement and validate tile-based work
 
-- Start with Voronoi, Perlin, and normal calculation.
+- Start with a headless MPI Voronoi generator and validate its PNG output in the desktop app.
+- Extend the shared row-tile kernel to Perlin and normal calculation.
 - Define tile ownership so every output vertex is written exactly once.
 - Handle global min/max normalization as a reduction.
 - Add halos or full-field reads where sampling requires values outside a tile.

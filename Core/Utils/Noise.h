@@ -1,5 +1,8 @@
 #include <glm/gtc/noise.hpp>
 #include "../Renderer/TerrainGeometry.h"
+#include "VoronoiKernel.h"
+
+#include <random>
 
 /*
 All noise interpolation techniques and the corresponding implementations are inspired by:
@@ -90,27 +93,6 @@ namespace Noise {
     ///////////
     //VORONOI// -- breaks monotony of homogenous noise by creating feature points
     ///////////
-    inline std::vector<glm::vec2> GenerateFeaturePoints(int resolution, int cellsPerAxis, int pointsPerCell)
-    {
-        std::vector<glm::vec2> pts;
-        float regionSize = float(resolution) / float(cellsPerAxis);
-
-        for (int gy = 0; gy < cellsPerAxis; ++gy)
-        {
-            for (int gx = 0; gx < cellsPerAxis; ++gx)
-            {
-                for (int k = 0; k < pointsPerCell; ++k)
-                {
-                    float px = (gx + Utils::randomFloatUniform(-1.0, 1.0)) * regionSize;
-                    float py = (gy + Utils::randomFloatUniform(-1.0, 1.0)) * regionSize;
-                    pts.push_back({ px, py });
-                }
-            }
-        }
-
-        return pts;
-    }
-
     inline std::vector<float> GenerateVoronoiRidges(std::vector<float>& vertices, size_t resolution)
     {
         auto& exposedVars = Renderer::TerrainGeometry::GetExposedVars();
@@ -119,34 +101,17 @@ namespace Noise {
 
         int cellsPerAxis = exposedVars.VoronoiCellsPerAxis;
         int pointsPerCell = exposedVars.VoronoiFeaturePointsPerCell;
-        std::vector<glm::vec2> features = GenerateFeaturePoints(resolution, cellsPerAxis, pointsPerCell);
+        std::random_device randomDevice;
+        const uint64_t seed = (static_cast<uint64_t>(randomDevice()) << 32) ^ randomDevice();
+        const std::vector<float> features =
+            Terrain::GenerateVoronoiFeaturePoints(static_cast<int>(resolution), cellsPerAxis, pointsPerCell, seed);
+        const std::vector<float> heights =
+            Terrain::ComputeVoronoiRows(static_cast<int>(resolution), features, 0, static_cast<int>(resolution));
 
-        for (int y = 0; y < resolution; ++y)
+        for (int y = 0; y < static_cast<int>(resolution); ++y)
         {
-            for (int x = 0; x < resolution; ++x)
-            {
-                float d1 = std::numeric_limits<float>::max();
-                float d2 = std::numeric_limits<float>::max();
-
-                for (const glm::vec2& p : features)
-                {
-                    float d = Utils::DistApprox((float)x, (float)y, p.x, p.y, resolution);
-
-                    //find smallest d1 and d2 for all feature points in region
-                    if (d < d1)
-                    {
-                        d2 = d1;
-                        d1 = d;
-                    }
-                    else if (d < d2)
-                    {
-                        d2 = d;
-                    }
-                }
-
-                //c1 = 1, c2 = -1
-                hm.Set(x, y, d1 - d2);
-            }
+            for (int x = 0; x < static_cast<int>(resolution); ++x)
+                hm.Set(x, y, heights[y * resolution + x]);
         }
 
         Renderer::TerrainGeometry::NormalizeZValues(vertices);

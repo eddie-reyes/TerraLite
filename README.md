@@ -36,3 +36,20 @@ Project files and build are generated using CMake. I recommend creating a build 
 cmake ..
 ```
 from that directory. This will generate relevant project files which you can then use to compile a working executable.
+
+## MPI terrain generation
+
+The headless MPI target distributes Voronoi heightmap rows across MPI ranks and writes a grayscale PNG. Configure it on an Ubuntu VM with Open MPI and CMake:
+
+```
+cmake -S . -B build-mpi -DTERRALITE_BUILD_GUI=OFF -DTERRALITE_BUILD_MPI=ON
+cmake --build build-mpi --target TerraLiteMPI
+```
+
+Place the executable at the same path on each VM, then run it from the host that has the machinefile:
+
+```
+mpirun -np 6 --machinefile /path/to/machinefile ./build-mpi/TerraLiteMPI --resolution 1024 --seed 1 --output terrain_mpi.png
+```
+
+The `--cells` and `--points-per-cell` options control the Voronoi feature layout. Rank 0 writes the output PNG, which can be loaded in TerraLite through **File > Open**. This is the first distributed stage; the remaining terrain algorithms are not yet part of the MPI executable.

@@ -1,0 +1,316 @@
+#include "../Utils/VoronoiKernel.h"
+#include "../Vendor/stb_image_write.h"
+
+#include <mpi.h>
+
+#include <algorithm>
+#include <charconv>
+#include <climits>
+#include <cstdint>
+#include <exception>
+#include <iostream>
+#include <string>
+#include <system_error>
+#include <vector>
+
+namespace
+{
+    struct Options
+    {
+        int resolution = 512;
+        int cellsPerAxis = 4;
+        int pointsPerCell = 1;
+        unsigned long long seed = 1;
+        std::string outputPath = "terrain_mpi.png";
+    };
+
+    enum class ParseResult
+    {
+        Success,
+        Help,
+        Error
+    };
+
+    void PrintUsage(const char* executable)
+    {
+        std::cout
+            << "Usage: " << executable
+            << " [--resolution N] [--cells N] [--points-per-cell N]"
+            << " [--seed N] [--output path]\n"
+            << "Defaults: resolution=512, cells=4, points-per-cell=1, seed=1,"
+            << " output=terrain_mpi.png\n";
+    }
+
+    bool ParseInteger(const char* text, int& value)
+    {
+        const std::string input(text);
+        const auto result = std::from_chars(input.data(), input.data() + input.size(), value);
+        return result.ec == std::errc{} && result.ptr == input.data() + input.size();
+    }
+
+    bool ParseSeed(const char* text, unsigned long long& value)
+    {
+        const std::string input(text);
+        const auto result = std::from_chars(input.data(), input.data() + input.size(), value);
+        return result.ec == std::errc{} && result.ptr == input.data() + input.size();
+    }
+
+    ParseResult ParseOptions(int argc, char** argv, Options& options)
+    {
+        for (int i = 1; i < argc; ++i)
+        {
+            const std::string argument(argv[i]);
+            if (argument == "--help" || argument == "-h")
+                return ParseResult::Help;
+
+            if (i + 1 >= argc)
+            {
+                std::cerr << "Missing value for " << argument << ".\n";
+                return ParseResult::Error;
+            }
+
+            const char* value = argv[++i];
+            if (argument == "--resolution")
+            {
+                if (!ParseInteger(value, options.resolution))
+                {
+                    std::cerr << "Invalid resolution: " << value << ".\n";
+                    return ParseResult::Error;
+                }
+            }
+            else if (argument == "--cells")
+            {
+                if (!ParseInteger(value, options.cellsPerAxis))
+                {
+                    std::cerr << "Invalid cell count: " << value << ".\n";
+                    return ParseResult::Error;
+                }
+            }
+            else if (argument == "--points-per-cell")
+            {
+                if (!ParseInteger(value, options.pointsPerCell))
+                {
+                    std::cerr << "Invalid feature-point count: " << value << ".\n";
+                    return ParseResult::Error;
+                }
+            }
+            else if (argument == "--seed")
+            {
+                if (!ParseSeed(value, options.seed))
+                {
+                    std::cerr << "Invalid seed: " << value << ".\n";
+                    return ParseResult::Error;
+                }
+            }
+            else if (argument == "--output")
+            {
+                options.outputPath = value;
+                if (options.outputPath.empty())
+                {
+                    std::cerr << "Output path cannot be empty.\n";
+                    return ParseResult::Error;
+                }
+            }
+            else
+            {
+                std::cerr << "Unknown argument: " << argument << ".\n";
+                return ParseResult::Error;
+            }
+        }
+
+        if (options.resolution <= 0 || options.cellsPerAxis <= 0 || options.pointsPerCell <= 0)
+        {
+            std::cerr << "Resolution, cell count, and feature-point count must be positive.\n";
+            return ParseResult::Error;
+        }
+
+        const size_t resolution = static_cast<size_t>(options.resolution);
+        if (resolution > static_cast<size_t>(INT_MAX) / resolution)
+        {
+            std::cerr << "Resolution is too large for MPI_Gatherv counts.\n";
+            return ParseResult::Error;
+        }
+
+        const size_t vertexCount = resolution * resolution;
+        if (vertexCount > INT_MAX)
+        {
+            std::cerr << "Resolution is too large for MPI_Gatherv counts.\n";
+            return ParseResult::Error;
+        }
+
+        const size_t cells = static_cast<size_t>(options.cellsPerAxis);
+        const size_t pointsPerCell = static_cast<size_t>(options.pointsPerCell);
+        if (cells > static_cast<size_t>(INT_MAX / 2) / cells ||
+            pointsPerCell > static_cast<size_t>(INT_MAX / 2) / (cells * cells))
+        {
+            std::cerr << "Feature-point count is too large for MPI broadcasts.\n";
+            return ParseResult::Error;
+        }
+
+        const size_t featureCount = cells * cells * pointsPerCell;
+        if (featureCount < 2)
+        {
+            std::cerr << "At least two feature points are required to generate ridges.\n";
+            return ParseResult::Error;
+        }
+
+        if (options.outputPath.size() > static_cast<size_t>(INT_MAX))
+        {
+            std::cerr << "Output path is too long.\n";
+            return ParseResult::Error;
+        }
+
+        return ParseResult::Success;
+    }
+
+    int Run(int argc, char** argv, int rank, int processCount)
+    {
+        Options options;
+        int parseStatus = static_cast<int>(ParseResult::Success);
+        if (rank == 0)
+            parseStatus = static_cast<int>(ParseOptions(argc, argv, options));
+
+        MPI_Bcast(&parseStatus, 1, MPI_INT, 0, MPI_COMM_WORLD);
+        if (parseStatus != static_cast<int>(ParseResult::Success))
+        {
+            if (rank == 0)
+                PrintUsage(argv[0]);
+            return parseStatus == static_cast<int>(ParseResult::Help) ? 0 : 2;
+        }
+
+        int config[3]{};
+        unsigned long long seed = 0;
+        int outputPathLength = 0;
+        if (rank == 0)
+        {
+            config[0] = options.resolution;
+            config[1] = options.cellsPerAxis;
+            config[2] = options.pointsPerCell;
+            seed = options.seed;
+            outputPathLength = static_cast<int>(options.outputPath.size());
+        }
+
+        MPI_Bcast(config, 3, MPI_INT, 0, MPI_COMM_WORLD);
+        MPI_Bcast(&seed, 1, MPI_UNSIGNED_LONG_LONG, 0, MPI_COMM_WORLD);
+        MPI_Bcast(&outputPathLength, 1, MPI_INT, 0, MPI_COMM_WORLD);
+
+        if (rank != 0)
+            options.outputPath.resize(outputPathLength);
+        MPI_Bcast(options.outputPath.data(), outputPathLength, MPI_CHAR, 0, MPI_COMM_WORLD);
+
+        options.resolution = config[0];
+        options.cellsPerAxis = config[1];
+        options.pointsPerCell = config[2];
+        options.seed = seed;
+
+        const size_t featureCount =
+            static_cast<size_t>(options.cellsPerAxis) * options.cellsPerAxis * options.pointsPerCell;
+        std::vector<float> features;
+        if (rank == 0)
+        {
+            features = Terrain::GenerateVoronoiFeaturePoints(
+                options.resolution, options.cellsPerAxis, options.pointsPerCell, options.seed);
+        }
+        else
+        {
+            features.resize(featureCount * 2);
+        }
+        MPI_Bcast(features.data(), static_cast<int>(features.size()), MPI_FLOAT, 0, MPI_COMM_WORLD);
+
+        std::vector<int> rowCounts(processCount);
+        std::vector<int> rowStarts(processCount);
+        std::vector<int> valueCounts(processCount);
+        std::vector<int> valueDisplacements(processCount);
+
+        int nextRow = 0;
+        for (int process = 0; process < processCount; ++process)
+        {
+            rowCounts[process] = options.resolution / processCount +
+                (process < options.resolution % processCount ? 1 : 0);
+            rowStarts[process] = nextRow;
+            valueCounts[process] = rowCounts[process] * options.resolution;
+            valueDisplacements[process] = nextRow * options.resolution;
+            nextRow += rowCounts[process];
+        }
+
+        const int localRowCount = rowCounts[rank];
+        MPI_Barrier(MPI_COMM_WORLD);
+        const double startTime = MPI_Wtime();
+        std::vector<float> localHeights = Terrain::ComputeVoronoiRows(
+            options.resolution, features, rowStarts[rank], localRowCount);
+
+        std::vector<float> heights;
+        if (rank == 0)
+            heights.resize(static_cast<size_t>(options.resolution) * options.resolution);
+
+        MPI_Gatherv(
+            localHeights.data(),
+            valueCounts[rank],
+            MPI_FLOAT,
+            rank == 0 ? heights.data() : nullptr,
+            rank == 0 ? valueCounts.data() : nullptr,
+            rank == 0 ? valueDisplacements.data() : nullptr,
+            MPI_FLOAT,
+            0,
+            MPI_COMM_WORLD);
+        MPI_Barrier(MPI_COMM_WORLD);
+
+        if (rank == 0)
+        {
+            const double computeAndGatherSeconds = MPI_Wtime() - startTime;
+            Terrain::NormalizeHeightMap(heights);
+
+            std::vector<unsigned char> pixels(heights.size());
+            for (size_t i = 0; i < heights.size(); ++i)
+            {
+                const float grayscale = std::clamp((heights[i] + 0.5f) * 255.0f, 0.0f, 255.0f);
+                pixels[i] = static_cast<unsigned char>(grayscale + 0.5f);
+            }
+
+            if (stbi_write_png(
+                    options.outputPath.c_str(),
+                    options.resolution,
+                    options.resolution,
+                    1,
+                    pixels.data(),
+                    options.resolution) == 0)
+            {
+                std::cerr << "Failed to write heightmap: " << options.outputPath << ".\n";
+                return 1;
+            }
+
+            std::cout << "Generated " << options.resolution << "x" << options.resolution
+                      << " Voronoi heightmap with " << processCount << " MPI ranks.\n"
+                      << "Compute and gather time: " << computeAndGatherSeconds << " seconds.\n"
+                      << "Seed: " << options.seed << "\n"
+                      << "Output: " << options.outputPath << "\n";
+        }
+
+        return 0;
+    }
+}
+
+int main(int argc, char** argv)
+{
+    MPI_Init(&argc, &argv);
+
+    int rank = 0;
+    int processCount = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &processCount);
+
+    int result = 0;
+    try
+    {
+        result = Run(argc, argv, rank, processCount);
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << "MPI rank " << rank << " failed: " << error.what() << "\n";
+        MPI_Abort(MPI_COMM_WORLD, 1);
+        result = 1;
+    }
+
+    MPI_Finalize();
+    return result;
+}
