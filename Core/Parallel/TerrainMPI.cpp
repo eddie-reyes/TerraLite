@@ -1,3 +1,4 @@
+#include "../Utils/DiamondSquareKernel.h"
 #include "../Utils/PerlinKernel.h"
 #include "../Utils/VoronoiKernel.h"
 #include "../Vendor/stb_image_write.h"
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <charconv>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <exception>
 #include <iostream>
@@ -19,7 +21,8 @@ namespace
     enum class Algorithm
     {
         Voronoi,
-        Perlin
+        Perlin,
+        DiamondSquare
     };
 
     struct Options
@@ -27,6 +30,8 @@ namespace
         int resolution = 512;
         int cellsPerAxis = 4;
         int pointsPerCell = 1;
+        float amplitude = 0.5f;
+        float persistence = 0.666f;
         Algorithm algorithm = Algorithm::Voronoi;
         unsigned long long seed = 1;
         std::string outputPath = "terrain_mpi.png";
@@ -43,9 +48,11 @@ namespace
     {
         std::cout
             << "Usage: " << executable
-            << " [--algorithm voronoi|perlin] [--resolution N] [--cells N] [--points-per-cell N]"
-            << " [--seed N] [--output path]\n"
-            << "Defaults: algorithm=voronoi, resolution=512, cells=4, points-per-cell=1, seed=1,"
+            << " [--algorithm voronoi|perlin|diamond-square] [--resolution N]"
+            << " [--cells N] [--points-per-cell N] [--seed N]"
+            << " [--amplitude N] [--persistence N] [--output path]\n"
+            << "Defaults: algorithm=voronoi, resolution=512, cells=4, points-per-cell=1,"
+            << " seed=1, amplitude=0.5, persistence=0.666,"
             << " output=terrain_mpi.png\n";
     }
 
@@ -61,6 +68,15 @@ namespace
         const std::string input(text);
         const auto result = std::from_chars(input.data(), input.data() + input.size(), value);
         return result.ec == std::errc{} && result.ptr == input.data() + input.size();
+    }
+
+    bool ParseFloat(const char* text, float& value)
+    {
+        const std::string input(text);
+        const auto result = std::from_chars(
+            input.data(), input.data() + input.size(), value, std::chars_format::general);
+        return result.ec == std::errc{} && result.ptr == input.data() + input.size() &&
+            std::isfinite(value);
     }
 
     ParseResult ParseOptions(int argc, char** argv, Options& options)
@@ -85,9 +101,12 @@ namespace
                     options.algorithm = Algorithm::Voronoi;
                 else if (algorithm == "perlin")
                     options.algorithm = Algorithm::Perlin;
+                else if (algorithm == "diamond-square")
+                    options.algorithm = Algorithm::DiamondSquare;
                 else
                 {
-                    std::cerr << "Unknown algorithm: " << value << ". Choose voronoi or perlin.\n";
+                    std::cerr << "Unknown algorithm: " << value
+                              << ". Choose voronoi, perlin, or diamond-square.\n";
                     return ParseResult::Error;
                 }
             }
@@ -120,6 +139,22 @@ namespace
                 if (!ParseSeed(value, options.seed))
                 {
                     std::cerr << "Invalid seed: " << value << ".\n";
+                    return ParseResult::Error;
+                }
+            }
+            else if (argument == "--amplitude")
+            {
+                if (!ParseFloat(value, options.amplitude))
+                {
+                    std::cerr << "Invalid amplitude: " << value << ".\n";
+                    return ParseResult::Error;
+                }
+            }
+            else if (argument == "--persistence")
+            {
+                if (!ParseFloat(value, options.persistence))
+                {
+                    std::cerr << "Invalid persistence: " << value << ".\n";
                     return ParseResult::Error;
                 }
             }
@@ -183,6 +218,20 @@ namespace
                 return ParseResult::Error;
             }
         }
+        else if (options.algorithm == Algorithm::DiamondSquare)
+        {
+            if (options.resolution < 2)
+            {
+                std::cerr << "Diamond-square resolution must be at least two.\n";
+                return ParseResult::Error;
+            }
+            if (options.amplitude < 0.0f || options.amplitude > 1.0f ||
+                options.persistence < 0.0f || options.persistence > 1.0f)
+            {
+                std::cerr << "Diamond-square amplitude and persistence must be between zero and one.\n";
+                return ParseResult::Error;
+            }
+        }
 
         if (options.outputPath.size() > static_cast<size_t>(INT_MAX))
         {
@@ -209,6 +258,7 @@ namespace
         }
 
         int config[4]{};
+        float diamondSquareParameters[2]{};
         unsigned long long seed = 0;
         int outputPathLength = 0;
         if (rank == 0)
@@ -217,11 +267,14 @@ namespace
             config[1] = options.cellsPerAxis;
             config[2] = options.pointsPerCell;
             config[3] = static_cast<int>(options.algorithm);
+            diamondSquareParameters[0] = options.amplitude;
+            diamondSquareParameters[1] = options.persistence;
             seed = options.seed;
             outputPathLength = static_cast<int>(options.outputPath.size());
         }
 
         MPI_Bcast(config, 4, MPI_INT, 0, MPI_COMM_WORLD);
+        MPI_Bcast(diamondSquareParameters, 2, MPI_FLOAT, 0, MPI_COMM_WORLD);
         MPI_Bcast(&seed, 1, MPI_UNSIGNED_LONG_LONG, 0, MPI_COMM_WORLD);
         MPI_Bcast(&outputPathLength, 1, MPI_INT, 0, MPI_COMM_WORLD);
 
@@ -233,6 +286,8 @@ namespace
         options.cellsPerAxis = config[1];
         options.pointsPerCell = config[2];
         options.algorithm = static_cast<Algorithm>(config[3]);
+        options.amplitude = diamondSquareParameters[0];
+        options.persistence = diamondSquareParameters[1];
         options.seed = seed;
 
         std::vector<float> features;
@@ -271,29 +326,71 @@ namespace
         const int localRowCount = rowCounts[rank];
         MPI_Barrier(MPI_COMM_WORLD);
         const double startTime = MPI_Wtime();
-        std::vector<float> localHeights = options.algorithm == Algorithm::Voronoi
-            ? Terrain::ComputeVoronoiRows(options.resolution, features, rowStarts[rank], localRowCount)
-            : Terrain::ComputePerlinRows(options.resolution, rowStarts[rank], localRowCount);
-
         std::vector<float> heights;
-        if (rank == 0)
-            heights.resize(static_cast<size_t>(options.resolution) * options.resolution);
+        if (options.algorithm == Algorithm::DiamondSquare)
+        {
+            heights = Terrain::InitializeDiamondSquareHeightMap(options.resolution, options.seed);
 
-        MPI_Gatherv(
-            localHeights.data(),
-            valueCounts[rank],
-            MPI_FLOAT,
-            rank == 0 ? heights.data() : nullptr,
-            rank == 0 ? valueCounts.data() : nullptr,
-            rank == 0 ? valueDisplacements.data() : nullptr,
-            MPI_FLOAT,
-            0,
-            MPI_COMM_WORLD);
+            auto synchronizeRows = [&]()
+            {
+                const auto rowBegin = heights.begin() + valueDisplacements[rank];
+                std::vector<float> localRows(rowBegin, rowBegin + valueCounts[rank]);
+                MPI_Allgatherv(
+                    localRows.data(),
+                    valueCounts[rank],
+                    MPI_FLOAT,
+                    heights.data(),
+                    valueCounts.data(),
+                    valueDisplacements.data(),
+                    MPI_FLOAT,
+                    MPI_COMM_WORLD);
+            };
+
+            int step = options.resolution;
+            int stage = 0;
+            float amplitude = options.amplitude;
+            while (step >= 1)
+            {
+                Terrain::ApplyDiamondStepRows(
+                    heights, options.resolution, rowStarts[rank], localRowCount,
+                    step, amplitude, options.seed, stage);
+                synchronizeRows();
+
+                Terrain::ApplySquareStepRows(
+                    heights, options.resolution, rowStarts[rank], localRowCount,
+                    step, amplitude, options.seed, stage);
+                synchronizeRows();
+
+                amplitude *= options.persistence;
+                step /= 2;
+                ++stage;
+            }
+        }
+        else
+        {
+            std::vector<float> localHeights = options.algorithm == Algorithm::Voronoi
+                ? Terrain::ComputeVoronoiRows(options.resolution, features, rowStarts[rank], localRowCount)
+                : Terrain::ComputePerlinRows(options.resolution, rowStarts[rank], localRowCount);
+
+            if (rank == 0)
+                heights.resize(static_cast<size_t>(options.resolution) * options.resolution);
+
+            MPI_Gatherv(
+                localHeights.data(),
+                valueCounts[rank],
+                MPI_FLOAT,
+                rank == 0 ? heights.data() : nullptr,
+                rank == 0 ? valueCounts.data() : nullptr,
+                rank == 0 ? valueDisplacements.data() : nullptr,
+                MPI_FLOAT,
+                0,
+                MPI_COMM_WORLD);
+        }
         MPI_Barrier(MPI_COMM_WORLD);
 
         if (rank == 0)
         {
-            const double computeAndGatherSeconds = MPI_Wtime() - startTime;
+            const double computeAndCommunicationSeconds = MPI_Wtime() - startTime;
             Terrain::NormalizeHeightMap(heights);
 
             std::vector<unsigned char> pixels(heights.size());
@@ -316,11 +413,17 @@ namespace
             }
 
             std::cout << "Generated " << options.resolution << "x" << options.resolution
-                      << (options.algorithm == Algorithm::Voronoi ? " Voronoi" : " Perlin")
+                      << (options.algorithm == Algorithm::Voronoi ? " Voronoi" :
+                          options.algorithm == Algorithm::Perlin ? " Perlin" : " Diamond-square")
                       << " heightmap with " << processCount << " MPI ranks.\n"
-                      << "Compute and gather time: " << computeAndGatherSeconds << " seconds.\n";
-            if (options.algorithm == Algorithm::Voronoi)
+                      << "Compute and communication time: " << computeAndCommunicationSeconds << " seconds.\n";
+            if (options.algorithm != Algorithm::Perlin)
                 std::cout << "Seed: " << options.seed << "\n";
+            if (options.algorithm == Algorithm::DiamondSquare)
+            {
+                std::cout << "Amplitude: " << options.amplitude << "\n"
+                          << "Persistence: " << options.persistence << "\n";
+            }
             std::cout << "Output: " << options.outputPath << "\n";
         }
 

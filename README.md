@@ -41,7 +41,7 @@ from that directory. This will generate relevant project files which you can the
 
 See [PARALLEL_ARCHITECTURE.md](./PARALLEL_ARCHITECTURE.md) for the implementation breakdown, data flow, parallelization boundaries, and current limitations.
 
-The headless MPI target distributes heightmap rows across MPI ranks and writes a grayscale PNG. It supports Voronoi ridges and Perlin noise; Voronoi is the default. Build it in Ubuntu 24.04 (WSL 2 is suitable) so the output is a Linux executable:
+The headless MPI target distributes heightmap calculations across MPI ranks and writes a grayscale PNG. It supports Voronoi ridges, Perlin noise, and Diamond-square; Voronoi is the default. Build it in Ubuntu 24.04 (WSL 2 is suitable) so the output is a Linux executable:
 
 ```
 sudo apt update
@@ -82,7 +82,9 @@ mpirun \
 
 When rebuilding, first copy the newly built `build-mpi/TerraLiteMPI` from WSL to `"$APP_DIR/TerraLiteMPI"` on the launch VM, then rerun the copy loop. The MPI ranks use the `ens3` VM network interface; confirm it is the reachable interface on every node. The key path, username, hostfile location, and number of ranks can be adjusted for the cluster.
 
-Select the computation with `--algorithm voronoi` or `--algorithm perlin`. For example, change the final application arguments above to `--algorithm perlin --resolution 1024 --output terrain_perlin_mpi.png`. The `--cells`, `--points-per-cell`, and `--seed` options affect Voronoi and are ignored by Perlin. Rank 0 writes the output PNG, which can be loaded in TerraLite through **File > Open**. Other terrain operations such as perturbation and erosion are not yet part of the MPI executable.
+Select the computation with `--algorithm voronoi`, `--algorithm perlin`, or `--algorithm diamond-square`. For example, change the final application arguments above to `--algorithm perlin --resolution 1024 --output terrain_perlin_mpi.png`, or use `--algorithm diamond-square --resolution 1024 --seed 1 --amplitude 0.5 --persistence 0.666 --output terrain_mpi.png`. The `--cells` and `--points-per-cell` options affect Voronoi only; Perlin ignores `--seed`, while Voronoi and Diamond-square use it. Diamond-square defaults to amplitude `0.5` and persistence `0.666`. Rank 0 writes the output PNG, which can be loaded in TerraLite through **File > Open**. Other terrain operations such as perturbation and erosion are not yet part of the MPI executable.
+
+To check Diamond-square output across rank counts, run the same seed and parameters once with `-np 1` and once with `-np 6`, using different `--output` filenames (for example, `diamond_1.png` and `diamond_6.png`). Compare the files on the launch VM with `cmp diamond_1.png diamond_6.png`; they should be identical.
 
 To download the generated PNG to the local Windows Downloads folder, run this from a local PowerShell terminal in the directory containing `pnd-lab-key.pem`:
 

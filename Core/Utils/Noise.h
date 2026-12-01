@@ -1,4 +1,5 @@
 #include "../Renderer/TerrainGeometry.h"
+#include "DiamondSquareKernel.h"
 #include "PerlinKernel.h"
 #include "VoronoiKernel.h"
 
@@ -25,65 +26,17 @@ namespace Noise {
 
         Renderer::HeightMap hm(resolution, vertices);
 
-        //initialize corners to random value -- NOTE: We use a uniform distribution instead of a gaussian distribution (not ideal). We opt for the former because its faster
-        hm.Set(0, 0, Utils::randomFloatUniform(-0.5, 0.5));
-        hm.Set(resolution - 1, 0, Utils::randomFloatUniform(-0.5, 0.5));
-        hm.Set(0, resolution - 1, Utils::randomFloatUniform(-0.5, 0.5));
-        hm.Set(resolution - 1, resolution - 1, Utils::randomFloatUniform(-0.5, 0.5));
-
-        int step = resolution;
-        float amplitude = exposedVars.DiamondSquareAmplitude;    
-        float persistence = exposedVars.DiamondSquarePersistance;
-
-        //iterative version
-        while (step >= 1)
+        std::random_device randomDevice;
+        const uint64_t seed = (static_cast<uint64_t>(randomDevice()) << 32) ^ randomDevice();
+        const std::vector<float> heights = Terrain::GenerateDiamondSquareHeightMap(
+            static_cast<int>(resolution),
+            exposedVars.DiamondSquareAmplitude,
+            exposedVars.DiamondSquarePersistance,
+            seed);
+        for (int y = 0; y < static_cast<int>(resolution); ++y)
         {
-            int half = step / 2;
-            if (half == 0) half = 1;
-
-            // Diamond step
-            for (int y = half; y < resolution; y += step)
-            {
-                for (int x = half; x < resolution; x += step)
-                {
-                    float a = hm.At(x - half, y - half); //bottom left
-                    float b = hm.At(x + half, y - half); //bottom right
-                    float c = hm.At(x - half, y + half); //upper left
-                    float d = hm.At(x + half, y + half); //upper right
-
-                    float avg = 0.25f * (a + b + c + d);
-
-                    // Smoothed midpoint displacement:
-                    // reduce displacement in low areas by scaling with avg
-                    float offset = Utils::randomFloatUniform(-amplitude, amplitude) * avg;
-
-                    hm.Set(x, y, avg + offset);
-
-                }
-            }
-
-            // Square step
-            for (int y = 0; y < resolution; y += half)
-            {
-                int startX = ((y / half) % 2 == 0) ? half : 0;
-
-                for (int x = startX; x < resolution; x += step)
-                {
-                    float a = hm.At(x - half, y); //left
-                    float b = hm.At(x + half, y); //right
-                    float c = hm.At(x, y - half); //up
-                    float d = hm.At(x, y + half); //down
-
-                    float avg = 0.25f * (a + b + c + d);
-                    float offset = Utils::randomFloatUniform(-amplitude, amplitude) * avg;
-
-                    hm.Set(x, y, avg + offset);
-                }
-            }
-
-            amplitude *= persistence;
-            step /= 2;
-            if (step == 0) break;
+            for (int x = 0; x < static_cast<int>(resolution); ++x)
+                hm.Set(x, y, heights[static_cast<size_t>(y) * resolution + x]);
         }
         
         Renderer::TerrainGeometry::NormalizeZValues(vertices);
