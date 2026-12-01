@@ -25,7 +25,7 @@ Terrain construction, noise generation, erosion, and normal calculation are impl
 | Perturbation | Read from an immutable source height field and write disjoint output tiles. | Bilinear sampling can cross tile boundaries. Make the full source field available to workers or provide sufficient halo data. Generate displacement fields once per job. |
 | Diamond-square | Compute disjoint row-owned points in each diamond or square phase, then synchronize the full height field between phases. | Implemented with deterministic coordinate-keyed perturbations and an `MPI_Allgatherv` after each phase. Every rank keeps a full read replica; only its owned rows are updated. This favors a simple, race-free first version over communication and memory efficiency. |
 | Erosion | Use per-iteration input/output state and explicit transfer accumulation or another race-free update strategy. | `FastErode` currently mutates both a vertex and its neighbor in place. Parallelizing that loop directly causes conflicting writes and potentially order-dependent results. A distributed design must define how boundary transfers and iteration barriers work. |
-| Normals | Compute disjoint vertex tiles after the height field is finalized. | Central differences read adjacent heights, so provide neighboring rows/columns at tile boundaries. |
+| Normals | Compute disjoint vertex rows after the height field is finalized. | Implemented as a shared central-difference kernel. When `--normal-output` is requested, ranks receive the normalized full height field, compute owned rows, and gather XYZ normals to rank 0 for RGB PNG encoding. |
 | Mesh construction | Build or assemble vertex/index data on the coordinator. | OpenGL buffer creation and upload remain on the process owning the graphics context. |
 
 `ApplyNoise` currently generates Diamond-square and Voronoi values before checking whether each feature is enabled. Record this behavior in baseline measurements and keep settings comparable between baseline and distributed runs. It may be optimized separately, but that change should be measured and not confused with distributed speedup.
@@ -33,8 +33,8 @@ Terrain construction, noise generation, erosion, and normal calculation are impl
 ## Proposed architecture
 
 1. **MPI ranks:** Launch the same headless terrain executable on all six VMs with `mpirun` and the provided machinefile.
-2. **Root rank:** Rank 0 parses job options, creates and broadcasts seeded Voronoi feature points when that algorithm is selected, gathers independent-stage results or coordinates Diamond-square synchronization, normalizes the height field, and writes a PNG.
-3. **Worker ranks:** Each rank computes a disjoint, balanced range of rows. Voronoi and Perlin return row blocks with `MPI_Gatherv`; Diamond-square synchronizes its replicated map with `MPI_Allgatherv` between phases. Workers do not need an OpenGL context.
+2. **Root rank:** Rank 0 parses job options, creates and broadcasts seeded Voronoi feature points when that algorithm is selected, gathers independent-stage results or coordinates Diamond-square synchronization, normalizes the height field, and writes the heightmap and any requested normal map.
+3. **Worker ranks:** Each rank computes a disjoint, balanced range of rows. Voronoi and Perlin return row blocks with `MPI_Gatherv`; Diamond-square synchronizes its replicated map with `MPI_Allgatherv` between phases. For optional normals, ranks compute rows from the normalized shared height field and return XYZ values with `MPI_Gatherv`. Workers do not need an OpenGL context.
 4. **GUI integration:** The existing desktop application remains separate and can import the generated grayscale PNG through its existing File > Open flow.
 5. **Failure boundary:** Standard MPI jobs commonly abort if a rank or node disappears. Verify fault-tolerance support in the installed Open MPI build; if resilient MPI is unavailable, use checkpointed job restart or another explicitly approved recovery mechanism rather than claiming in-job rank recovery.
 
@@ -62,7 +62,7 @@ Docker Swarm is one possible deployment for coordinator and worker containers on
 ### 3. Implement and validate tile-based work
 
 - Start with a headless MPI Voronoi generator and validate its PNG output in the desktop app.
-- Extend the shared row-tile kernel to Perlin, Diamond-square, and normal calculation. Perlin and Diamond-square are implemented; distributed normal calculation remains.
+- Extend the shared row-tile kernel to Perlin, Diamond-square, and normal calculation. All three are implemented; optional MPI normal-map generation still needs cluster validation.
 - Define tile ownership so every output vertex is written exactly once.
 - Handle global min/max normalization as a reduction.
 - Add halos or full-field reads where sampling requires values outside a tile.

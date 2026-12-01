@@ -2,6 +2,7 @@
 #include "Maths.h"
 #include "Noise.h"
 #include "../Utils/Globals.h"
+#include "../Utils/NormalKernel.h"
 
 namespace Renderer {
 
@@ -95,42 +96,19 @@ namespace Renderer {
 
 	void TerrainGeometry::CalculateNormals(){
 
-		m_vertexData.normals.clear();
-		m_vertexData.normals.reserve(m_Resolution * m_Resolution * 3);
-
-		float sideLength = 4.0f / m_Resolution;
-
-		HeightMap hm(m_Resolution, m_vertexData.vertices);
-
-		//central differencing solver
-		//1. Get indices of neighboring vertices (left, right, up, down)
-		//2. Differentiate along X and Y axis to get the normal vector components (dx, dy)
-		//3. Z component is the side length of the grid cell
-		//4. Normalize
-
-		for (size_t y = 0 ; y < m_Resolution; y++) {
-			for (size_t x = 0; x < m_Resolution; x++) {
-
-				float centerHeight = hm.At(x, y);
-
-				float leftHeight = (x > 0) ? hm.At(x - 1, y) : centerHeight;
-				float rightHeight = (x < m_Resolution - 1) ? hm.At(x + 1, y) : centerHeight;
-				float upHeight = (y > 0) ? hm.At(x, y - 1) : centerHeight;
-				float downHeight = (y < m_Resolution - 1) ? hm.At(x, y + 1) : centerHeight;
-
-				float dx = rightHeight - leftHeight;
-				float dy = downHeight - upHeight;
-
-				glm::vec3 normal(dx, dy, sideLength);
-				normal = glm::normalize(normal);
-
-				m_vertexData.normals.push_back(normal.x);
-				m_vertexData.normals.push_back(normal.y);
-				m_vertexData.normals.push_back(normal.z);
-
-			}
-
+		if (m_Resolution == 0) {
+			m_vertexData.normals.clear();
+			return;
 		}
+
+		const int resolution = static_cast<int>(m_Resolution);
+		std::vector<float> heights;
+		heights.reserve(m_Resolution * m_Resolution);
+		for (size_t index = 2; index < m_vertexData.vertices.size(); index += 3)
+			heights.push_back(m_vertexData.vertices[index]);
+
+		m_vertexData.normals = Terrain::ComputeNormalRows(
+			heights, resolution, 0, resolution, 4.0f / static_cast<float>(resolution));
 
 	}
 

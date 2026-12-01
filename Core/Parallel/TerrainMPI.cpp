@@ -1,4 +1,5 @@
 #include "../Utils/DiamondSquareKernel.h"
+#include "../Utils/NormalKernel.h"
 #include "../Utils/PerlinKernel.h"
 #include "../Utils/VoronoiKernel.h"
 #include "../Vendor/stb_image_write.h"
@@ -35,6 +36,7 @@ namespace
         Algorithm algorithm = Algorithm::Voronoi;
         unsigned long long seed = 1;
         std::string outputPath = "terrain_mpi.png";
+        std::string normalOutputPath;
     };
 
     enum class ParseResult
@@ -50,10 +52,11 @@ namespace
             << "Usage: " << executable
             << " [--algorithm voronoi|perlin|diamond-square] [--resolution N]"
             << " [--cells N] [--points-per-cell N] [--seed N]"
-            << " [--amplitude N] [--persistence N] [--output path]\n"
+            << " [--amplitude N] [--persistence N] [--output path]"
+            << " [--normal-output path]\n"
             << "Defaults: algorithm=voronoi, resolution=512, cells=4, points-per-cell=1,"
             << " seed=1, amplitude=0.5, persistence=0.666,"
-            << " output=terrain_mpi.png\n";
+            << " output=terrain_mpi.png; normal output is optional\n";
     }
 
     bool ParseInteger(const char* text, int& value)
@@ -167,6 +170,15 @@ namespace
                     return ParseResult::Error;
                 }
             }
+            else if (argument == "--normal-output")
+            {
+                options.normalOutputPath = value;
+                if (options.normalOutputPath.empty())
+                {
+                    std::cerr << "Normal output path cannot be empty.\n";
+                    return ParseResult::Error;
+                }
+            }
             else
             {
                 std::cerr << "Unknown argument: " << argument << ".\n";
@@ -191,6 +203,11 @@ namespace
         if (vertexCount > INT_MAX)
         {
             std::cerr << "Resolution is too large for MPI_Gatherv counts.\n";
+            return ParseResult::Error;
+        }
+        if (!options.normalOutputPath.empty() && vertexCount > INT_MAX / 3)
+        {
+            std::cerr << "Resolution is too large for MPI normal-map gather counts.\n";
             return ParseResult::Error;
         }
 
@@ -238,6 +255,16 @@ namespace
             std::cerr << "Output path is too long.\n";
             return ParseResult::Error;
         }
+        if (options.normalOutputPath.size() > static_cast<size_t>(INT_MAX))
+        {
+            std::cerr << "Normal output path is too long.\n";
+            return ParseResult::Error;
+        }
+        if (!options.normalOutputPath.empty() && options.normalOutputPath == options.outputPath)
+        {
+            std::cerr << "Heightmap and normal-map output paths must be different.\n";
+            return ParseResult::Error;
+        }
 
         return ParseResult::Success;
     }
@@ -261,6 +288,7 @@ namespace
         float diamondSquareParameters[2]{};
         unsigned long long seed = 0;
         int outputPathLength = 0;
+        int normalOutputPathLength = 0;
         if (rank == 0)
         {
             config[0] = options.resolution;
@@ -271,16 +299,29 @@ namespace
             diamondSquareParameters[1] = options.persistence;
             seed = options.seed;
             outputPathLength = static_cast<int>(options.outputPath.size());
+            normalOutputPathLength = static_cast<int>(options.normalOutputPath.size());
         }
 
         MPI_Bcast(config, 4, MPI_INT, 0, MPI_COMM_WORLD);
         MPI_Bcast(diamondSquareParameters, 2, MPI_FLOAT, 0, MPI_COMM_WORLD);
         MPI_Bcast(&seed, 1, MPI_UNSIGNED_LONG_LONG, 0, MPI_COMM_WORLD);
         MPI_Bcast(&outputPathLength, 1, MPI_INT, 0, MPI_COMM_WORLD);
+        MPI_Bcast(&normalOutputPathLength, 1, MPI_INT, 0, MPI_COMM_WORLD);
 
         if (rank != 0)
             options.outputPath.resize(outputPathLength);
         MPI_Bcast(options.outputPath.data(), outputPathLength, MPI_CHAR, 0, MPI_COMM_WORLD);
+        if (rank != 0)
+            options.normalOutputPath.resize(normalOutputPathLength);
+        if (normalOutputPathLength > 0)
+        {
+            MPI_Bcast(
+                options.normalOutputPath.data(),
+                normalOutputPathLength,
+                MPI_CHAR,
+                0,
+                MPI_COMM_WORLD);
+        }
 
         options.resolution = config[0];
         options.cellsPerAxis = config[1];
@@ -388,11 +429,58 @@ namespace
         }
         MPI_Barrier(MPI_COMM_WORLD);
 
+        double computeAndCommunicationSeconds = 0.0;
         if (rank == 0)
         {
-            const double computeAndCommunicationSeconds = MPI_Wtime() - startTime;
+            computeAndCommunicationSeconds = MPI_Wtime() - startTime;
             Terrain::NormalizeHeightMap(heights);
+        }
 
+        std::vector<float> normals;
+        double normalComputeAndCommunicationSeconds = 0.0;
+        if (!options.normalOutputPath.empty())
+        {
+            const double normalStartTime = MPI_Wtime();
+            const size_t heightCount = static_cast<size_t>(options.resolution) * options.resolution;
+            if (rank != 0)
+                heights.resize(heightCount);
+            MPI_Bcast(heights.data(), static_cast<int>(heightCount), MPI_FLOAT, 0, MPI_COMM_WORLD);
+
+            std::vector<int> normalCounts(processCount);
+            std::vector<int> normalDisplacements(processCount);
+            for (int process = 0; process < processCount; ++process)
+            {
+                normalCounts[process] = valueCounts[process] * 3;
+                normalDisplacements[process] = valueDisplacements[process] * 3;
+            }
+
+            std::vector<float> localNormals = Terrain::ComputeNormalRows(
+                heights,
+                options.resolution,
+                rowStarts[rank],
+                localRowCount,
+                4.0f / options.resolution);
+            if (rank == 0)
+                normals.resize(heightCount * 3);
+
+            MPI_Gatherv(
+                localNormals.data(),
+                normalCounts[rank],
+                MPI_FLOAT,
+                rank == 0 ? normals.data() : nullptr,
+                rank == 0 ? normalCounts.data() : nullptr,
+                rank == 0 ? normalDisplacements.data() : nullptr,
+                MPI_FLOAT,
+                0,
+                MPI_COMM_WORLD);
+            MPI_Barrier(MPI_COMM_WORLD);
+            if (rank == 0)
+                normalComputeAndCommunicationSeconds = MPI_Wtime() - normalStartTime;
+        }
+
+        int outputStatus = 0;
+        if (rank == 0)
+        {
             std::vector<unsigned char> pixels(heights.size());
             for (size_t i = 0; i < heights.size(); ++i)
             {
@@ -409,25 +497,55 @@ namespace
                     options.resolution) == 0)
             {
                 std::cerr << "Failed to write heightmap: " << options.outputPath << ".\n";
-                return 1;
+                outputStatus = 1;
             }
 
-            std::cout << "Generated " << options.resolution << "x" << options.resolution
-                      << (options.algorithm == Algorithm::Voronoi ? " Voronoi" :
-                          options.algorithm == Algorithm::Perlin ? " Perlin" : " Diamond-square")
-                      << " heightmap with " << processCount << " MPI ranks.\n"
-                      << "Compute and communication time: " << computeAndCommunicationSeconds << " seconds.\n";
-            if (options.algorithm != Algorithm::Perlin)
-                std::cout << "Seed: " << options.seed << "\n";
-            if (options.algorithm == Algorithm::DiamondSquare)
+            if (outputStatus == 0 && !options.normalOutputPath.empty())
             {
-                std::cout << "Amplitude: " << options.amplitude << "\n"
-                          << "Persistence: " << options.persistence << "\n";
+                std::vector<unsigned char> normalPixels(normals.size());
+                for (size_t i = 0; i < normals.size(); ++i)
+                {
+                    const float encoded = std::clamp((normals[i] + 1.0f) * 127.5f, 0.0f, 255.0f);
+                    normalPixels[i] = static_cast<unsigned char>(encoded + 0.5f);
+                }
+
+                if (stbi_write_png(
+                        options.normalOutputPath.c_str(),
+                        options.resolution,
+                        options.resolution,
+                        3,
+                        normalPixels.data(),
+                        options.resolution * 3) == 0)
+                {
+                    std::cerr << "Failed to write normal map: " << options.normalOutputPath << ".\n";
+                    outputStatus = 1;
+                }
             }
-            std::cout << "Output: " << options.outputPath << "\n";
+
+            if (outputStatus == 0)
+            {
+                std::cout << "Generated " << options.resolution << "x" << options.resolution
+                          << (options.algorithm == Algorithm::Voronoi ? " Voronoi" :
+                              options.algorithm == Algorithm::Perlin ? " Perlin" : " Diamond-square")
+                          << " heightmap with " << processCount << " MPI ranks.\n"
+                          << "Compute and communication time: " << computeAndCommunicationSeconds << " seconds.\n";
+                if (!options.normalOutputPath.empty())
+                    std::cout << "Normal compute and communication time: "
+                              << normalComputeAndCommunicationSeconds << " seconds.\n"
+                              << "Normal output: " << options.normalOutputPath << "\n";
+                if (options.algorithm != Algorithm::Perlin)
+                    std::cout << "Seed: " << options.seed << "\n";
+                if (options.algorithm == Algorithm::DiamondSquare)
+                {
+                    std::cout << "Amplitude: " << options.amplitude << "\n"
+                              << "Persistence: " << options.persistence << "\n";
+                }
+                std::cout << "Output: " << options.outputPath << "\n";
+            }
         }
 
-        return 0;
+        MPI_Bcast(&outputStatus, 1, MPI_INT, 0, MPI_COMM_WORLD);
+        return outputStatus;
     }
 }
 

@@ -9,6 +9,13 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(TERRALITE_BUILD_GUI "Build the OpenGL desktop application" ON)
 option(TERRALITE_BUILD_MPI "Build the MPI terrain generator" OFF)
 
+include(CTest)
+if (BUILD_TESTING)
+    add_executable(TerraLiteNormalKernelTests tests/NormalKernelTests.cpp)
+    target_include_directories(TerraLiteNormalKernelTests PRIVATE Core/Utils)
+    add_test(NAME TerraLiteNormalKernelTests COMMAND TerraLiteNormalKernelTests)
+endif()
+
 if (TERRALITE_BUILD_GUI)
     include(Dependencies.cmake)
     add_subdirectory(Core)
@@ -33,6 +40,7 @@ if (TERRALITE_BUILD_MPI)
     add_executable(TerraLiteMPI
         Core/Parallel/TerrainMPI.cpp
         Core/Utils/DiamondSquareKernel.h
+        Core/Utils/NormalKernel.h
         Core/Utils/PerlinKernel.h
         Core/Utils/VoronoiKernel.h
         Core/Vendor/stb_image_write.cpp
