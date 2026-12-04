@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" role="img" aria-labelledby="title description">
+  <title id="title">TerraLite original sequential desktop application</title>
+  <desc id="description">Introductory slide describing the original CPU-based GUI terrain workflow: ImGui controls configure sequential CPU generation and post-processing, then OpenGL renders the terrain and heightmaps can be opened or saved.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#46627f"/>
+    </marker>
+    <style>
+      text { font-family: Aptos, "Segoe UI", Arial, sans-serif; fill: #142337; }
+      .title { font-size: 34px; font-weight: 700; }
+      .subtitle { font-size: 19px; fill: #52657a; }
+      .heading { font-size: 22px; font-weight: 700; }
+      .body { font-size: 18px; }
+      .small { font-size: 16px; }
+      .muted { fill: #52657a; }
+      .card { fill: #ffffff; stroke: #b7c5d5; stroke-width: 2; }
+      .cpu { fill: #fffaf0; stroke: #c9a85d; stroke-width: 2; }
+      .gpu { fill: #edf5fb; stroke: #8eabc5; stroke-width: 2; }
+      .flow { stroke: #46627f; stroke-width: 3; fill: none; marker-end: url(#arrow); }
+      .divider { stroke: #d2dce7; stroke-width: 2; }
+    </style>
+  </defs>
+  <rect width="1600" height="900" fill="#f4f7fb"/>
+
+  <text x="70" y="66" class="title">TerraLite | The original desktop terrain generator</text>
+  <text x="70" y="101" class="subtitle">A user configures a terrain in the GUI; the CPU builds it in sequence, then OpenGL displays it.</text>
+
+  <rect x="70" y="160" width="300" height="440" rx="16" class="card"/>
+  <text x="98" y="205" class="heading">1 | Configure in GUI</text>
+  <text x="98" y="249" class="body">ImGui controls</text>
+  <line x1="98" y1="270" x2="342" y2="270" class="divider"/>
+  <text x="98" y="309" class="small">Terrain resolution</text>
+  <text x="98" y="343" class="small">Diamond-square settings</text>
+  <text x="98" y="377" class="small">Voronoi cells and points</text>
+  <text x="98" y="411" class="small">Mix weights and Z scale</text>
+  <text x="98" y="445" class="small">Perturbation and erosion</text>
+  <rect x="96" y="490" width="248" height="75" rx="10" fill="#f3f7fb"/>
+  <text x="116" y="520" class="small muted">Changing settings triggers</text>
+  <text x="116" y="544" class="small muted">a terrain rebuild on the CPU.</text>
+
+  <path d="M370 380 H414" class="flow"/>
+
+  <rect x="425" y="145" width="655" height="470" rx="18" class="cpu"/>
+  <text x="455" y="190" class="heading">2 | Generate on the CPU — sequentially</text>
+  <text x="455" y="221" class="small muted">One main thread processes the height values, one stage after another.</text>
+
+  <rect x="455" y="250" width="272" height="110" rx="12" class="card"/>
+  <text x="478" y="286" class="body" font-weight="700">Build terrain grid</text>
+  <text x="478" y="318" class="small">Create vertices and triangle</text>
+  <text x="478" y="341" class="small">indices at the chosen resolution.</text>
+
+  <path d="M727 305 H765" class="flow"/>
+
+  <rect x="775" y="250" width="275" height="110" rx="12" class="card"/>
+  <text x="798" y="286" class="body" font-weight="700">Create + mix noise</text>
+  <text x="798" y="318" class="small">Diamond-square, then Voronoi;</text>
+  <text x="798" y="341" class="small">mix enabled height patterns.</text>
+
+  <path d="M912 360 V390" class="flow"/>
+
+  <rect x="775" y="400" width="275" height="82" rx="12" class="card"/>
+  <text x="798" y="433" class="body" font-weight="700">Optional perturbation</text>
+  <text x="798" y="461" class="small">Displace and resample heights.</text>
+
+  <path d="M775 441 H745" class="flow"/>
+
+  <rect x="455" y="400" width="272" height="82" rx="12" class="card"/>
+  <text x="478" y="433" class="body" font-weight="700">Optional erosion</text>
+  <text x="478" y="461" class="small">Repeat the CPU erosion iterations.</text>
+
+  <path d="M591 482 V510" class="flow"/>
+
+  <rect x="455" y="520" width="595" height="66" rx="12" fill="#f3f7fb" stroke="#c7d3e0" stroke-width="1.5"/>
+  <text x="478" y="550" class="body" font-weight="700">Calculate surface normals</text>
+  <text x="748" y="550" class="small muted">from the finished height field on the CPU</text>
+
+  <path d="M1050 553 H1125" class="flow"/>
+
+  <rect x="1135" y="160" width="395" height="440" rx="16" class="gpu"/>
+  <text x="1165" y="205" class="heading">3 | Display with OpenGL</text>
+  <text x="1165" y="250" class="body">Upload vertices, indices,</text>
+  <text x="1165" y="278" class="body">and normals to GPU buffers.</text>
+  <line x1="1165" y1="305" x2="1500" y2="305" class="divider"/>
+  <text x="1165" y="347" class="body">Draw the triangle mesh</text>
+  <text x="1165" y="375" class="body">each frame.</text>
+  <rect x="1170" y="420" width="320" height="132" rx="12" fill="#ffffff" stroke="#b7c5d5" stroke-width="1.5"/>
+  <path d="M1195 516 L1233 469 L1267 496 L1304 446 L1340 493 L1372 462 L1410 518 Z" fill="#9db49a" stroke="#536f61" stroke-width="2"/>
+  <path d="M1195 516 H1410" stroke="#536f61" stroke-width="2"/>
+  <text x="1195" y="540" class="small muted">Interactive 3D terrain view</text>
+
+  <rect x="70" y="670" width="1460" height="145" rx="16" class="card"/>
+  <text x="100" y="715" class="heading">Heightmap files</text>
+  <text x="100" y="754" class="body">File → Open imports a grayscale PNG as terrain heights.</text>
+  <text x="100" y="784" class="body">File → Save exports the current heights as a grayscale PNG.</text>
+  <line x1="790" y1="695" x2="790" y2="790" class="divider"/>
+  <text x="830" y="715" class="heading">Key idea</text>
+  <text x="830" y="754" class="body">Terrain generation and post-processing are CPU work;</text>
+  <text x="830" y="784" class="body">OpenGL is used to render the resulting mesh, not generate its noise.</text>
+
+  <text x="70" y="860" class="small muted">This original GUI workflow is single-process and sequential; the separate MPI program distributes selected calculations across ranks.</text>
+</svg>

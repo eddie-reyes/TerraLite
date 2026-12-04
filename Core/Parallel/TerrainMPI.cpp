@@ -6,6 +6,7 @@
 #include "../Utils/PerlinKernel.h"
 #include "../Utils/VoronoiKernel.h"
 #include "../Vendor/stb_image_write.h"
+#include "CheckpointFile.h"
 
 #include <mpi.h>
 
@@ -15,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <system_error>
@@ -49,6 +51,9 @@ namespace
         int erosionIterations = 50;
         float erosionTalus = 4.0f;
         float erosionStrength = 0.25f;
+        std::string checkpointPath;
+        bool resume = false;
+        int checkpointInterval = 5;
     };
 
     enum class ParseResult
@@ -68,12 +73,14 @@ namespace
             << " [--voronoi-mix N] [--output path]"
             << " [--normal-output path] [--perturb]"
             << " [--erosion] [--erosion-iterations N] [--erosion-talus N]"
-            << " [--erosion-strength N] [--perturb-displacement N]\n"
+            << " [--erosion-strength N] [--perturb-displacement N]"
+            << " [--checkpoint path] [--checkpoint-interval N] [--resume]\n"
             << "Defaults: algorithm=voronoi, resolution=512, cells=4, points-per-cell=1,"
             << " seed=1, amplitude=0.5, persistence=0.666,"
             << " mixed weights=0.666 diamond-square and 0.333 Voronoi,"
             << " output=terrain_mpi.png; normal output, perturbation, and erosion are optional;"
-            << " perturb displacement=0.25, erosion iterations=50, talus=4, strength=0.25\n";
+            << " perturb displacement=0.25, erosion iterations=50, talus=4, strength=0.25;"
+            << " checkpoint interval=5 erosion iterations\n";
     }
 
     bool ParseInteger(const char* text, int& value)
@@ -114,6 +121,11 @@ namespace
             if (argument == "--erosion")
             {
                 options.erosion = true;
+                continue;
+            }
+            if (argument == "--resume")
+            {
+                options.resume = true;
                 continue;
             }
 
@@ -238,6 +250,23 @@ namespace
                     return ParseResult::Error;
                 }
             }
+            else if (argument == "--checkpoint")
+            {
+                options.checkpointPath = value;
+                if (options.checkpointPath.empty())
+                {
+                    std::cerr << "Checkpoint path cannot be empty.\n";
+                    return ParseResult::Error;
+                }
+            }
+            else if (argument == "--checkpoint-interval")
+            {
+                if (!ParseInteger(value, options.checkpointInterval))
+                {
+                    std::cerr << "Invalid checkpoint interval: " << value << ".\n";
+                    return ParseResult::Error;
+                }
+            }
             else if (argument == "--output")
             {
                 options.outputPath = value;
@@ -281,6 +310,11 @@ namespace
         if (options.erosionIterations < 1 || options.erosionIterations > 100)
         {
             std::cerr << "Erosion iterations must be between one and one hundred.\n";
+            return ParseResult::Error;
+        }
+        if (options.checkpointInterval < 1 || options.checkpointInterval > 100)
+        {
+            std::cerr << "Checkpoint interval must be between one and one hundred.\n";
             return ParseResult::Error;
         }
         if (options.erosionTalus < 0.0f || options.erosionTalus > 16.0f)
@@ -379,6 +413,23 @@ namespace
             std::cerr << "Normal output path is too long.\n";
             return ParseResult::Error;
         }
+        if (options.checkpointPath.size() > static_cast<size_t>(INT_MAX))
+        {
+            std::cerr << "Checkpoint path is too long.\n";
+            return ParseResult::Error;
+        }
+        if (options.resume && options.checkpointPath.empty())
+        {
+            std::cerr << "--resume requires --checkpoint.\n";
+            return ParseResult::Error;
+        }
+        if (!options.checkpointPath.empty() &&
+            (options.checkpointPath == options.outputPath ||
+             options.checkpointPath == options.normalOutputPath))
+        {
+            std::cerr << "Checkpoint and image output paths must be different.\n";
+            return ParseResult::Error;
+        }
         if (!options.normalOutputPath.empty() && options.normalOutputPath == options.outputPath)
         {
             std::cerr << "Heightmap and normal-map output paths must be different.\n";
@@ -386,6 +437,145 @@ namespace
         }
 
         return ParseResult::Success;
+    }
+
+    TerraMPI::CheckpointConfiguration MakeCheckpointConfiguration(const Options& options)
+    {
+        TerraMPI::CheckpointConfiguration configuration;
+        configuration.resolution = options.resolution;
+        configuration.cellsPerAxis = options.cellsPerAxis;
+        configuration.pointsPerCell = options.pointsPerCell;
+        configuration.algorithm = static_cast<int>(options.algorithm);
+        configuration.seed = options.seed;
+        configuration.amplitude = options.amplitude;
+        configuration.persistence = options.persistence;
+        configuration.diamondSquareMix = options.diamondSquareMix;
+        configuration.voronoiMix = options.voronoiMix;
+        configuration.perturb = options.perturb ? 1U : 0U;
+        configuration.perturbDisplacement = options.perturbDisplacement;
+        configuration.erosion = options.erosion ? 1U : 0U;
+        configuration.erosionIterations = options.erosionIterations;
+        configuration.erosionTalus = options.erosionTalus;
+        configuration.erosionStrength = options.erosionStrength;
+        return configuration;
+    }
+
+    int SaveCheckpointCollectively(
+        const Options& options,
+        const TerraMPI::CheckpointConfiguration& configuration,
+        TerraMPI::CheckpointSnapshot& snapshot,
+        int rank)
+    {
+        if (options.checkpointPath.empty())
+            return 0;
+
+        int status = 0;
+        if (rank == 0)
+        {
+            try
+            {
+                TerraMPI::WriteCheckpoint(options.checkpointPath, configuration, snapshot);
+                std::cout << "Checkpoint saved: " << options.checkpointPath << "\n";
+                std::vector<float>().swap(snapshot.heights);
+            }
+            catch (const std::exception& error)
+            {
+                std::cerr << "Failed to write checkpoint: " << error.what() << "\n";
+                status = 1;
+            }
+        }
+        MPI_Bcast(&status, 1, MPI_INT, 0, MPI_COMM_WORLD);
+        return status;
+    }
+
+    bool WritePngAtomically(
+        const std::string& path,
+        int width,
+        int height,
+        int components,
+        const void* pixels,
+        int stride)
+    {
+        const std::filesystem::path destination(path);
+        const std::filesystem::path temporary =
+            TerraMPI::CheckpointDetail::TemporaryPath(destination);
+        try
+        {
+            if (stbi_write_png(
+                    temporary.string().c_str(),
+                    width,
+                    height,
+                    components,
+                    pixels,
+                    stride) == 0)
+            {
+                std::error_code ignored;
+                std::filesystem::remove(temporary, ignored);
+                return false;
+            }
+            TerraMPI::CheckpointDetail::ReplaceFileAtomically(temporary, destination);
+            return true;
+        }
+        catch (...)
+        {
+            std::error_code ignored;
+            std::filesystem::remove(temporary, ignored);
+            throw;
+        }
+    }
+
+    int LoadCheckpointCollectively(
+        const Options& options,
+        const TerraMPI::CheckpointConfiguration& configuration,
+        size_t heightCount,
+        TerraMPI::CheckpointSnapshot& snapshot,
+        int rank)
+    {
+        int status = 0;
+        if (rank == 0)
+        {
+            try
+            {
+                snapshot = TerraMPI::ReadCheckpoint(options.checkpointPath, configuration);
+                if (snapshot.stage == TerraMPI::CheckpointStage::ErosionProgress &&
+                    (!options.erosion ||
+                     snapshot.completedErosionIterations > options.erosionIterations))
+                {
+                    throw std::runtime_error(
+                        "Checkpoint erosion progress is incompatible with this run.");
+                }
+                if (snapshot.stage == TerraMPI::CheckpointStage::PerturbComplete &&
+                    !options.perturb)
+                {
+                    throw std::runtime_error(
+                        "Checkpoint perturbation stage is incompatible with this run.");
+                }
+            }
+            catch (const std::exception& error)
+            {
+                std::cerr << "Failed to resume checkpoint: " << error.what() << "\n";
+                status = 1;
+            }
+        }
+
+        MPI_Bcast(&status, 1, MPI_INT, 0, MPI_COMM_WORLD);
+        if (status != 0)
+            return status;
+
+        int progress[2]{};
+        if (rank == 0)
+        {
+            progress[0] = static_cast<int>(snapshot.stage);
+            progress[1] = snapshot.completedErosionIterations;
+        }
+        MPI_Bcast(progress, 2, MPI_INT, 0, MPI_COMM_WORLD);
+
+        if (rank != 0)
+            snapshot.heights.resize(heightCount);
+        MPI_Bcast(snapshot.heights.data(), static_cast<int>(heightCount), MPI_FLOAT, 0, MPI_COMM_WORLD);
+        snapshot.stage = static_cast<TerraMPI::CheckpointStage>(progress[0]);
+        snapshot.completedErosionIterations = progress[1];
+        return 0;
     }
 
     std::vector<float> GenerateDistributedDiamondSquare(
@@ -454,11 +644,12 @@ namespace
             return parseStatus == static_cast<int>(ParseResult::Help) ? 0 : 2;
         }
 
-        int config[7]{};
+        int config[9]{};
         float parameters[7]{};
         unsigned long long seed = 0;
         int outputPathLength = 0;
         int normalOutputPathLength = 0;
+        int checkpointPathLength = 0;
         if (rank == 0)
         {
             config[0] = options.resolution;
@@ -468,6 +659,8 @@ namespace
             config[4] = options.perturb ? 1 : 0;
             config[5] = options.erosion ? 1 : 0;
             config[6] = options.erosionIterations;
+            config[7] = options.checkpointInterval;
+            config[8] = options.resume ? 1 : 0;
             parameters[0] = options.amplitude;
             parameters[1] = options.persistence;
             parameters[2] = options.perturbDisplacement;
@@ -478,13 +671,15 @@ namespace
             seed = options.seed;
             outputPathLength = static_cast<int>(options.outputPath.size());
             normalOutputPathLength = static_cast<int>(options.normalOutputPath.size());
+            checkpointPathLength = static_cast<int>(options.checkpointPath.size());
         }
 
-        MPI_Bcast(config, 7, MPI_INT, 0, MPI_COMM_WORLD);
+        MPI_Bcast(config, 9, MPI_INT, 0, MPI_COMM_WORLD);
         MPI_Bcast(parameters, 7, MPI_FLOAT, 0, MPI_COMM_WORLD);
         MPI_Bcast(&seed, 1, MPI_UNSIGNED_LONG_LONG, 0, MPI_COMM_WORLD);
         MPI_Bcast(&outputPathLength, 1, MPI_INT, 0, MPI_COMM_WORLD);
         MPI_Bcast(&normalOutputPathLength, 1, MPI_INT, 0, MPI_COMM_WORLD);
+        MPI_Bcast(&checkpointPathLength, 1, MPI_INT, 0, MPI_COMM_WORLD);
 
         if (rank != 0)
             options.outputPath.resize(outputPathLength);
@@ -500,6 +695,17 @@ namespace
                 0,
                 MPI_COMM_WORLD);
         }
+        if (rank != 0)
+            options.checkpointPath.resize(checkpointPathLength);
+        if (checkpointPathLength > 0)
+        {
+            MPI_Bcast(
+                options.checkpointPath.data(),
+                checkpointPathLength,
+                MPI_CHAR,
+                0,
+                MPI_COMM_WORLD);
+        }
 
         options.resolution = config[0];
         options.cellsPerAxis = config[1];
@@ -508,6 +714,8 @@ namespace
         options.perturb = config[4] != 0;
         options.erosion = config[5] != 0;
         options.erosionIterations = config[6];
+        options.checkpointInterval = config[7];
+        options.resume = config[8] != 0;
         options.amplitude = parameters[0];
         options.persistence = parameters[1];
         options.perturbDisplacement = parameters[2];
@@ -553,91 +761,113 @@ namespace
         const int localRowCount = rowCounts[rank];
         const size_t heightCount =
             static_cast<size_t>(options.resolution) * options.resolution;
+        const TerraMPI::CheckpointConfiguration checkpointConfiguration =
+            MakeCheckpointConfiguration(options);
+        TerraMPI::CheckpointSnapshot checkpointSnapshot;
+        TerraMPI::CheckpointStage completedStage = TerraMPI::CheckpointStage::BaseComplete;
+        int completedErosionIterations = 0;
+        std::vector<float> heights;
+        if (options.resume)
+        {
+            if (LoadCheckpointCollectively(
+                    options,
+                    checkpointConfiguration,
+                    heightCount,
+                    checkpointSnapshot,
+                    rank) != 0)
+                return 1;
+            heights = std::move(checkpointSnapshot.heights);
+            completedStage = checkpointSnapshot.stage;
+            completedErosionIterations = checkpointSnapshot.completedErosionIterations;
+        }
+
         MPI_Barrier(MPI_COMM_WORLD);
         const double startTime = MPI_Wtime();
-        std::vector<float> heights;
-        if (options.algorithm == Algorithm::DiamondSquare)
+        if (!options.resume)
         {
-            heights = GenerateDistributedDiamondSquare(
-                options.resolution,
-                options.amplitude,
-                options.persistence,
-                options.seed,
-                rank,
-                rowStarts[rank],
-                localRowCount,
-                valueCounts,
-                valueDisplacements);
-        }
-        else if (options.algorithm == Algorithm::Mixed)
-        {
-            heights = GenerateDistributedDiamondSquare(
-                options.resolution,
-                options.amplitude,
-                options.persistence,
-                options.seed,
-                rank,
-                rowStarts[rank],
-                localRowCount,
-                valueCounts,
-                valueDisplacements);
+            if (options.algorithm == Algorithm::DiamondSquare)
+            {
+                heights = GenerateDistributedDiamondSquare(
+                    options.resolution,
+                    options.amplitude,
+                    options.persistence,
+                    options.seed,
+                    rank,
+                    rowStarts[rank],
+                    localRowCount,
+                    valueCounts,
+                    valueDisplacements);
+            }
+            else if (options.algorithm == Algorithm::Mixed)
+            {
+                heights = GenerateDistributedDiamondSquare(
+                    options.resolution,
+                    options.amplitude,
+                    options.persistence,
+                    options.seed,
+                    rank,
+                    rowStarts[rank],
+                    localRowCount,
+                    valueCounts,
+                    valueDisplacements);
 
-            const std::vector<float> localVoronoiHeights = Terrain::ComputeVoronoiRows(
-                options.resolution,
-                features,
-                rowStarts[rank],
-                localRowCount);
-            std::vector<float> voronoiHeights(heightCount);
-            MPI_Allgatherv(
-                localVoronoiHeights.data(),
-                valueCounts[rank],
-                MPI_FLOAT,
-                voronoiHeights.data(),
-                valueCounts.data(),
-                valueDisplacements.data(),
-                MPI_FLOAT,
-                MPI_COMM_WORLD);
+                const std::vector<float> localVoronoiHeights = Terrain::ComputeVoronoiRows(
+                    options.resolution,
+                    features,
+                    rowStarts[rank],
+                    localRowCount);
+                std::vector<float> voronoiHeights(heightCount);
+                MPI_Allgatherv(
+                    localVoronoiHeights.data(),
+                    valueCounts[rank],
+                    MPI_FLOAT,
+                    voronoiHeights.data(),
+                    valueCounts.data(),
+                    valueDisplacements.data(),
+                    MPI_FLOAT,
+                    MPI_COMM_WORLD);
 
-            Terrain::NormalizeHeightMap(heights);
-            Terrain::NormalizeHeightMap(voronoiHeights);
-            const std::vector<float> localMixedHeights = Terrain::MixHeightRows(
-                heights,
-                voronoiHeights,
-                options.resolution,
-                rowStarts[rank],
-                localRowCount,
-                options.diamondSquareMix,
-                options.voronoiMix);
-            MPI_Allgatherv(
-                localMixedHeights.data(),
-                valueCounts[rank],
-                MPI_FLOAT,
-                heights.data(),
-                valueCounts.data(),
-                valueDisplacements.data(),
-                MPI_FLOAT,
-                MPI_COMM_WORLD);
-            Terrain::NormalizeHeightMap(heights);
-        }
-        else
-        {
-            std::vector<float> localHeights = options.algorithm == Algorithm::Voronoi
-                ? Terrain::ComputeVoronoiRows(options.resolution, features, rowStarts[rank], localRowCount)
-                : Terrain::ComputePerlinRows(options.resolution, rowStarts[rank], localRowCount);
+                Terrain::NormalizeHeightMap(heights);
+                Terrain::NormalizeHeightMap(voronoiHeights);
+                const std::vector<float> localMixedHeights = Terrain::MixHeightRows(
+                    heights,
+                    voronoiHeights,
+                    options.resolution,
+                    rowStarts[rank],
+                    localRowCount,
+                    options.diamondSquareMix,
+                    options.voronoiMix);
+                MPI_Allgatherv(
+                    localMixedHeights.data(),
+                    valueCounts[rank],
+                    MPI_FLOAT,
+                    heights.data(),
+                    valueCounts.data(),
+                    valueDisplacements.data(),
+                    MPI_FLOAT,
+                    MPI_COMM_WORLD);
+                Terrain::NormalizeHeightMap(heights);
+            }
+            else
+            {
+                std::vector<float> localHeights = options.algorithm == Algorithm::Voronoi
+                    ? Terrain::ComputeVoronoiRows(options.resolution, features, rowStarts[rank], localRowCount)
+                    : Terrain::ComputePerlinRows(options.resolution, rowStarts[rank], localRowCount);
 
-            if (rank == 0)
-                heights.resize(static_cast<size_t>(options.resolution) * options.resolution);
+                if (rank == 0)
+                    heights.resize(static_cast<size_t>(options.resolution) * options.resolution);
 
-            MPI_Gatherv(
-                localHeights.data(),
-                valueCounts[rank],
-                MPI_FLOAT,
-                rank == 0 ? heights.data() : nullptr,
-                rank == 0 ? valueCounts.data() : nullptr,
-                rank == 0 ? valueDisplacements.data() : nullptr,
-                MPI_FLOAT,
-                0,
-                MPI_COMM_WORLD);
+                MPI_Gatherv(
+                    localHeights.data(),
+                    valueCounts[rank],
+                    MPI_FLOAT,
+                    rank == 0 ? heights.data() : nullptr,
+                    rank == 0 ? valueCounts.data() : nullptr,
+                    rank == 0 ? valueDisplacements.data() : nullptr,
+                    MPI_FLOAT,
+                    0,
+                    MPI_COMM_WORLD);
+            }
         }
         MPI_Barrier(MPI_COMM_WORLD);
 
@@ -645,8 +875,19 @@ namespace
         if (rank == 0)
         {
             computeAndCommunicationSeconds = MPI_Wtime() - startTime;
-            if (options.algorithm != Algorithm::Mixed)
+            if (!options.resume && options.algorithm != Algorithm::Mixed)
                 Terrain::NormalizeHeightMap(heights);
+        }
+
+        if (!options.resume)
+        {
+            checkpointSnapshot.stage = TerraMPI::CheckpointStage::BaseComplete;
+            checkpointSnapshot.completedErosionIterations = 0;
+            if (rank == 0 && !options.checkpointPath.empty())
+                checkpointSnapshot.heights = heights;
+            if (SaveCheckpointCollectively(
+                    options, checkpointConfiguration, checkpointSnapshot, rank) != 0)
+                return 1;
         }
 
         auto broadcastHeights = [&]()
@@ -657,7 +898,7 @@ namespace
         };
 
         double perturbComputeAndCommunicationSeconds = 0.0;
-        if (options.perturb)
+        if (options.perturb && completedStage == TerraMPI::CheckpointStage::BaseComplete)
         {
             const double perturbStartTime = MPI_Wtime();
             broadcastHeights();
@@ -712,10 +953,18 @@ namespace
             MPI_Barrier(MPI_COMM_WORLD);
             if (rank == 0)
                 perturbComputeAndCommunicationSeconds = MPI_Wtime() - perturbStartTime;
+            completedStage = TerraMPI::CheckpointStage::PerturbComplete;
+            checkpointSnapshot.stage = completedStage;
+            checkpointSnapshot.completedErosionIterations = 0;
+            if (rank == 0 && !options.checkpointPath.empty())
+                checkpointSnapshot.heights = heights;
+            if (SaveCheckpointCollectively(
+                    options, checkpointConfiguration, checkpointSnapshot, rank) != 0)
+                return 1;
         }
 
         double erosionComputeAndCommunicationSeconds = 0.0;
-        if (options.erosion)
+        if (options.erosion && completedStage != TerraMPI::CheckpointStage::PipelineComplete)
         {
             const double erosionStartTime = MPI_Wtime();
             broadcastHeights();
@@ -725,7 +974,9 @@ namespace
             std::vector<unsigned char> transferDirections(heightCount);
             std::vector<float> nextHeights(heightCount);
 
-            for (int iteration = 0; iteration < options.erosionIterations; ++iteration)
+            for (int iteration = completedErosionIterations;
+                 iteration < options.erosionIterations;
+                 ++iteration)
             {
                 const Terrain::ErosionTransfers localTransfers =
                     Terrain::ComputeErosionTransfersRows(
@@ -771,12 +1022,37 @@ namespace
                     MPI_FLOAT,
                     MPI_COMM_WORLD);
                 heights.swap(nextHeights);
+
+                completedErosionIterations = iteration + 1;
+                if (completedErosionIterations % options.checkpointInterval == 0 ||
+                    completedErosionIterations == options.erosionIterations)
+                {
+                    checkpointSnapshot.stage = TerraMPI::CheckpointStage::ErosionProgress;
+                    checkpointSnapshot.completedErosionIterations = completedErosionIterations;
+                    if (rank == 0 && !options.checkpointPath.empty())
+                        checkpointSnapshot.heights = heights;
+                    if (SaveCheckpointCollectively(
+                            options, checkpointConfiguration, checkpointSnapshot, rank) != 0)
+                        return 1;
+                }
             }
 
             Terrain::NormalizeHeightMap(heights);
             MPI_Barrier(MPI_COMM_WORLD);
             if (rank == 0)
                 erosionComputeAndCommunicationSeconds = MPI_Wtime() - erosionStartTime;
+        }
+
+        if (completedStage != TerraMPI::CheckpointStage::PipelineComplete)
+        {
+            checkpointSnapshot.stage = TerraMPI::CheckpointStage::PipelineComplete;
+            checkpointSnapshot.completedErosionIterations = 0;
+            if (rank == 0 && !options.checkpointPath.empty())
+                checkpointSnapshot.heights = heights;
+            if (SaveCheckpointCollectively(
+                    options, checkpointConfiguration, checkpointSnapshot, rank) != 0)
+                return 1;
+            completedStage = TerraMPI::CheckpointStage::PipelineComplete;
         }
 
         std::vector<float> normals;
@@ -828,15 +1104,23 @@ namespace
                 pixels[i] = static_cast<unsigned char>(grayscale + 0.5f);
             }
 
-            if (stbi_write_png(
-                    options.outputPath.c_str(),
-                    options.resolution,
-                    options.resolution,
-                    1,
-                    pixels.data(),
-                    options.resolution) == 0)
+            try
             {
-                std::cerr << "Failed to write heightmap: " << options.outputPath << ".\n";
+                if (!WritePngAtomically(
+                        options.outputPath,
+                        options.resolution,
+                        options.resolution,
+                        1,
+                        pixels.data(),
+                        options.resolution))
+                {
+                    std::cerr << "Failed to write heightmap: " << options.outputPath << ".\n";
+                    outputStatus = 1;
+                }
+            }
+            catch (const std::exception& error)
+            {
+                std::cerr << "Failed to write heightmap: " << error.what() << "\n";
                 outputStatus = 1;
             }
 
@@ -849,15 +1133,24 @@ namespace
                     normalPixels[i] = static_cast<unsigned char>(encoded + 0.5f);
                 }
 
-                if (stbi_write_png(
-                        options.normalOutputPath.c_str(),
-                        options.resolution,
-                        options.resolution,
-                        3,
-                        normalPixels.data(),
-                        options.resolution * 3) == 0)
+                try
                 {
-                    std::cerr << "Failed to write normal map: " << options.normalOutputPath << ".\n";
+                    if (!WritePngAtomically(
+                            options.normalOutputPath,
+                            options.resolution,
+                            options.resolution,
+                            3,
+                            normalPixels.data(),
+                            options.resolution * 3))
+                    {
+                        std::cerr << "Failed to write normal map: "
+                                  << options.normalOutputPath << ".\n";
+                        outputStatus = 1;
+                    }
+                }
+                catch (const std::exception& error)
+                {
+                    std::cerr << "Failed to write normal map: " << error.what() << "\n";
                     outputStatus = 1;
                 }
             }

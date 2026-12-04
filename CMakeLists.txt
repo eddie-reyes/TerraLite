@@ -14,6 +14,10 @@ if (BUILD_TESTING)
     add_executable(TerraLiteNormalKernelTests tests/NormalKernelTests.cpp)
     target_include_directories(TerraLiteNormalKernelTests PRIVATE Core/Utils)
     add_test(NAME TerraLiteNormalKernelTests COMMAND TerraLiteNormalKernelTests)
+
+    add_executable(TerraLiteCheckpointTests tests/CheckpointTests.cpp)
+    target_include_directories(TerraLiteCheckpointTests PRIVATE Core/Parallel)
+    add_test(NAME TerraLiteCheckpointTests COMMAND TerraLiteCheckpointTests)
 endif()
 
 if (TERRALITE_BUILD_GUI)
@@ -39,6 +43,7 @@ if (TERRALITE_BUILD_MPI)
 
     add_executable(TerraLiteMPI
         Core/Parallel/TerrainMPI.cpp
+        Core/Parallel/CheckpointFile.h
         Core/Utils/DiamondSquareKernel.h
         Core/Utils/ErosionKernel.h
         Core/Utils/MixedHeightKernel.h

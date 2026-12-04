@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" role="img" aria-labelledby="title description">
+  <title id="title">TerraLite mixed terrain generation pipeline</title>
+  <desc id="description">Slide-ready dataflow for mixed Diamond-square and Voronoi generation, weighted mixing, optional perturbation and erosion, and final height and normal map output.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#46627f"/>
+    </marker>
+    <style>
+      text { font-family: Aptos, "Segoe UI", Arial, sans-serif; fill: #142337; }
+      .title { font-size: 34px; font-weight: 700; }
+      .subtitle { font-size: 19px; fill: #52657a; }
+      .heading { font-size: 20px; font-weight: 700; }
+      .body { font-size: 16px; }
+      .small { font-size: 14px; }
+      .muted { fill: #52657a; }
+      .card { fill: #ffffff; stroke: #b7c5d5; stroke-width: 2; }
+      .subcard { fill: #f3f7fb; stroke: #c7d3e0; stroke-width: 1.5; }
+      .optional { fill: #fffaf0; stroke: #c9a85d; stroke-width: 2; stroke-dasharray: 8 5; }
+      .line { stroke: #46627f; stroke-width: 3; fill: none; marker-end: url(#arrow); }
+    </style>
+  </defs>
+  <rect width="1600" height="900" fill="#f4f7fb"/>
+
+  <text x="60" y="66" class="title">TerraLite MPI | Mixed terrain dataflow</text>
+  <text x="60" y="101" class="subtitle">Rows are rank-owned; collective synchronization makes dependent stages use a consistent full map.</text>
+
+  <rect x="52" y="205" width="176" height="380" rx="14" class="card"/>
+  <text x="72" y="245" class="heading">Job input</text>
+  <text x="72" y="286" class="body">Resolution</text>
+  <text x="72" y="314" class="body">Seed + parameters</text>
+  <text x="72" y="342" class="body">Mix weights</text>
+  <text x="72" y="370" class="body">Optional flags</text>
+  <text x="72" y="425" class="small muted">Balanced contiguous</text>
+  <text x="72" y="447" class="small muted">row range per rank</text>
+  <text x="72" y="493" class="small muted">Rank 0 configures</text>
+  <text x="72" y="515" class="small muted">and also computes.</text>
+
+  <path d="M228 395 H260" class="line"/>
+
+  <rect x="270" y="175" width="300" height="440" rx="14" class="card"/>
+  <text x="292" y="215" class="heading">1 | Parallel base fields</text>
+  <text x="292" y="245" class="small muted">Both are calculated across ranks</text>
+  <rect x="290" y="270" width="260" height="142" rx="10" class="subcard"/>
+  <text x="308" y="301" class="body" font-weight="700">Diamond-square</text>
+  <text x="308" y="328" class="small">Ranks update owned rows.</text>
+  <text x="308" y="351" class="small">Allgatherv after diamond and</text>
+  <text x="308" y="374" class="small">square phases synchronize reads.</text>
+  <rect x="290" y="430" width="260" height="158" rx="10" class="subcard"/>
+  <text x="308" y="461" class="body" font-weight="700">Voronoi</text>
+  <text x="308" y="488" class="small">Rank 0 seeds feature points;</text>
+  <text x="308" y="511" class="small">Bcast shares them. Ranks compute</text>
+  <text x="308" y="534" class="small">their own output rows, then</text>
+  <text x="308" y="557" class="small">Allgatherv replicates the field.</text>
+
+  <path d="M570 395 H602" class="line"/>
+
+  <rect x="612" y="205" width="204" height="380" rx="14" class="card"/>
+  <text x="632" y="245" class="heading">2 | Mix rows</text>
+  <text x="632" y="286" class="body">Normalize both</text>
+  <text x="632" y="309" class="body">components, then:</text>
+  <rect x="628" y="335" width="172" height="72" rx="9" fill="#eaf3fb"/>
+  <text x="644" y="364" class="small" font-weight="700">wDS x DS +</text>
+  <text x="644" y="387" class="small" font-weight="700">wV x Voronoi</text>
+  <text x="632" y="441" class="body">Mix owned rows.</text>
+  <text x="632" y="469" class="body">Allgatherv result;</text>
+  <text x="632" y="497" class="body">normalize mixed map.</text>
+  <text x="632" y="548" class="small muted">Default weights:</text>
+  <text x="632" y="570" class="small muted">0.666 / 0.333</text>
+
+  <path d="M816 395 H842" class="line"/>
+
+  <rect x="852" y="175" width="204" height="440" rx="14" class="optional"/>
+  <text x="872" y="215" class="heading">3 | Perturb</text>
+  <text x="872" y="245" class="small muted">Optional: --perturb</text>
+  <text x="872" y="296" class="body">Generate two seeded</text>
+  <text x="872" y="322" class="body">Diamond-square</text>
+  <text x="872" y="348" class="body">displacement maps.</text>
+  <text x="872" y="399" class="body">Each rank samples</text>
+  <text x="872" y="425" class="body">owned rows from the</text>
+  <text x="872" y="451" class="body">shared source map.</text>
+  <text x="872" y="502" class="body">Allgatherv rows;</text>
+  <text x="872" y="528" class="body">normalize result.</text>
+  <text x="872" y="578" class="small muted">Skipped unless enabled</text>
+
+  <path d="M1056 395 H1082" class="line"/>
+
+  <rect x="1092" y="175" width="224" height="440" rx="14" class="optional"/>
+  <text x="1112" y="215" class="heading">4 | Erosion</text>
+  <text x="1112" y="245" class="small muted">Optional: --erosion</text>
+  <text x="1112" y="294" class="body">For each iteration:</text>
+  <text x="1112" y="331" class="body">1. Read common snapshot;</text>
+  <text x="1112" y="365" class="body">2. Compute owned-cell</text>
+  <text x="1132" y="389" class="body">transfers;</text>
+  <text x="1112" y="423" class="body">3. Allgatherv transfers;</text>
+  <text x="1112" y="457" class="body">4. Update owned rows;</text>
+  <text x="1112" y="491" class="body">5. Allgatherv next map.</text>
+  <text x="1112" y="538" class="small muted">Normalize after stage.</text>
+  <text x="1112" y="560" class="small muted">Snapshot model; differs from</text>
+  <text x="1112" y="580" class="small muted">the GUI's in-place erosion</text>
+
+  <path d="M1316 395 H1342" class="line"/>
+
+  <rect x="1352" y="205" width="196" height="380" rx="14" class="card"/>
+  <text x="1372" y="245" class="heading">5 | Final outputs</text>
+  <text x="1372" y="292" class="body">Rank 0 writes the</text>
+  <text x="1372" y="318" class="body">final grayscale</text>
+  <text x="1372" y="344" class="body">heightmap PNG.</text>
+  <line x1="1372" y1="372" x2="1528" y2="372" stroke="#d2dce7" stroke-width="2"/>
+  <text x="1372" y="410" class="body">If normal output is</text>
+  <text x="1372" y="436" class="body">requested: broadcast</text>
+  <text x="1372" y="462" class="body">final map; compute</text>
+  <text x="1372" y="488" class="body">owned normal rows;</text>
+  <text x="1372" y="514" class="body">Gatherv to rank 0.</text>
+  <text x="1372" y="554" class="small muted">Rank 0 writes RGB PNG</text>
+
+  <rect x="52" y="655" width="1496" height="205" rx="14" fill="#eaf3fb" stroke="#b7c5d5" stroke-width="2"/>
+  <text x="78" y="695" class="heading">Data ownership and synchronization</text>
+  <text x="78" y="731" class="body">Perlin and standalone Voronoi: ranks hold local row buffers; MPI_Gatherv assembles the field on rank 0.</text>
+  <text x="78" y="762" class="body">Diamond-square, mixed, perturbation, and erosion: ranks retain full maps for shared reads, but update only owned rows.</text>
+  <text x="78" y="793" class="body">Normal calculation reads the final full map on each rank and gathers XYZ rows to rank 0. Collectives exchange data at stage boundaries.</text>
+  <text x="78" y="832" class="small muted">Dashed stages are opt-in. If disabled, the pipeline bypasses them; requested normals use the final height field.</text>
+</svg>

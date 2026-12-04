@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" role="img" aria-labelledby="title description">
+  <title id="title">TerraLite MPI cluster topology with restart recovery</title>
+  <desc id="description">Slide-ready cluster topology showing an external supervisor, atomic checkpoints on the launch VM, distributed MPI ranks, restart and repartition flow, and remaining single points of failure.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#46627f"/>
+    </marker>
+    <marker id="green-arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#32745a"/>
+    </marker>
+    <style>
+      text { font-family: Aptos, "Segoe UI", Arial, sans-serif; fill: #142337; }
+      .title { font-size: 34px; font-weight: 700; }
+      .subtitle { font-size: 19px; fill: #52657a; }
+      .heading { font-size: 21px; font-weight: 700; }
+      .body { font-size: 17px; }
+      .small { font-size: 15px; }
+      .muted { fill: #52657a; }
+      .card { fill: #ffffff; stroke: #b7c5d5; stroke-width: 2; }
+      .head { fill: #eaf1f8; }
+      .line { stroke: #46627f; stroke-width: 3; fill: none; marker-end: url(#arrow); }
+      .recovery { stroke: #32745a; stroke-width: 3; fill: none; marker-end: url(#green-arrow); }
+    </style>
+  </defs>
+  <rect width="1600" height="900" fill="#f4f7fb"/>
+
+  <text x="70" y="66" class="title">TerraLite MPI | Cluster topology + recovery</text>
+  <text x="70" y="101" class="subtitle">External supervisor restarts the MPI job from launch-host checkpoints; ranks are repartitioned.</text>
+
+  <rect x="70" y="130" width="455" height="132" rx="14" class="card"/>
+  <text x="96" y="166" class="heading">Launch VM | supervisor</text>
+  <text x="96" y="197" class="body">SSH host preflight, rank scaling,</text>
+  <text x="96" y="222" class="body">bounded retry after MPI failure</text>
+  <text x="96" y="246" class="small muted">run_mpi_resilient.sh</text>
+
+  <rect x="572" y="130" width="455" height="132" rx="14" class="card"/>
+  <text x="598" y="166" class="heading">Launch VM | checkpoint store</text>
+  <text x="598" y="197" class="body">Atomic full-map snapshots + stage</text>
+  <text x="598" y="222" class="body">and erosion progress metadata</text>
+  <text x="598" y="246" class="small muted">Base / post-perturb / periodic erosion</text>
+
+  <rect x="1074" y="130" width="456" height="132" rx="14" class="card"/>
+  <text x="1100" y="166" class="heading">Rank 0 | final artifacts</text>
+  <text x="1100" y="197" class="body">Atomically publishes height PNG</text>
+  <text x="1100" y="222" class="body">and optional normal PNG on success</text>
+  <text x="1100" y="246" class="small muted">Checkpoint retained for later restart</text>
+
+  <rect x="64" y="310" width="1472" height="340" rx="20" fill="#fffafa" stroke="#c45151" stroke-width="3" stroke-dasharray="12 8"/>
+  <rect x="700" y="290" width="810" height="42" rx="10" fill="#c45151"/>
+  <text x="720" y="318" font-size="18" font-weight="700" fill="#ffffff">MPI JOB FAILURE DOMAIN | rank loss can abort communicator</text>
+
+  <rect x="100" y="360" width="420" height="160" rx="14" class="card"/>
+  <path d="M114 360 H506 Q520 360 520 374 V408 H100 V374 Q100 360 114 360Z" class="head"/>
+  <text x="124" y="393" class="heading">VM 1 | Launch + compute</text>
+  <text x="124" y="446" class="body" font-weight="700">Rank 0</text>
+  <text x="124" y="475" class="body">Parses options, computes owned rows,</text>
+  <text x="124" y="500" class="body">loads/saves checkpoints, writes PNGs.</text>
+
+  <rect x="590" y="360" width="420" height="160" rx="14" class="card"/>
+  <path d="M604 360 H996 Q1010 360 1010 374 V408 H590 V374 Q590 360 604 360Z" class="head"/>
+  <text x="614" y="393" class="heading">VM 2 | Compute ranks</text>
+  <text x="614" y="446" class="body" font-weight="700">Ranks 1 ... q</text>
+  <text x="614" y="475" class="body">Static contiguous row ownership;</text>
+  <text x="614" y="500" class="body">full maps replicated when required.</text>
+
+  <rect x="1080" y="360" width="420" height="160" rx="14" class="card"/>
+  <path d="M1094 360 H1486 Q1500 360 1500 374 V408 H1080 V374 Q1080 360 1094 360Z" class="head"/>
+  <text x="1104" y="393" class="heading">VM K | Additional ranks</text>
+  <text x="1104" y="446" class="body" font-weight="700">Ranks ... P-1</text>
+  <text x="1104" y="475" class="body">Same executable and communicator;</text>
+  <text x="1104" y="500" class="body">rank count may shrink after restart.</text>
+
+  <path d="M520 440 H580" class="line"/>
+  <path d="M1010 440 H1070" class="line"/>
+
+  <rect x="100" y="545" width="1400" height="72" rx="12" fill="#eaf3fb" stroke="#b7c5d5" stroke-width="2"/>
+  <text x="126" y="575" class="body" font-weight="700">MPI collectives over TCP / ens3</text>
+  <text x="126" y="601" class="small">MPI_Bcast: settings  |  MPI_Allgatherv: phase and iteration maps  |  MPI_Gatherv: output rows</text>
+
+  <rect x="70" y="680" width="700" height="115" rx="14" fill="#edf6f1" stroke="#9bbbaa" stroke-width="2"/>
+  <text x="96" y="716" class="heading">Failure → bounded job restart</text>
+  <text x="96" y="747" class="body">MPI exits → supervisor re-probes hosts,</text>
+  <text x="96" y="774" class="body">excludes unreachable nodes, retries.</text>
+
+  <path d="M770 737 H820" class="recovery"/>
+
+  <rect x="830" y="680" width="700" height="115" rx="14" fill="#edf6f1" stroke="#9bbbaa" stroke-width="2"/>
+  <text x="856" y="716" class="heading">Resume → recompute ownership</text>
+  <text x="856" y="747" class="body">Rank 0 restores the latest map; all ranks</text>
+  <text x="856" y="774" class="body">derive balanced rows for the new rank count.</text>
+
+  <rect x="70" y="820" width="1460" height="48" rx="10" fill="#fff1f0" stroke="#d88b8b" stroke-width="1.5"/>
+  <text x="94" y="850" class="small"><tspan font-weight="700">Not in-job MPI recovery.</tspan> Launch VM/controller and checkpoint storage are trusted single points of failure; work since the last checkpoint is repeated.</text>
+</svg>
